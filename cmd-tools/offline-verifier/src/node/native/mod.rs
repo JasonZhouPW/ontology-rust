@@ -246,6 +246,36 @@ pub fn replay(input: &[u8]) -> NodeResult<Value> {
     )
 }
 
+fn query_context(height: u32, time: u32) -> Context<'static> {
+    Context {
+        network: network(),
+        height,
+        time,
+        preexec: true,
+        witnesses: BTreeSet::new(),
+        caller: None,
+        destroyed: BTreeMap::new(),
+        gas: None,
+        tx_hash: None,
+        events: Vec::new(),
+        cross_hashes: Vec::new(),
+    }
+}
+
+fn genesis_snapshot() -> NodeResult<&'static Storage> {
+    static GENESIS: std::sync::OnceLock<Result<Storage, String>> = std::sync::OnceLock::new();
+    GENESIS
+        .get_or_init(|| {
+            genesis_storage(&mut query_context(0, 1_530_316_800)).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| e.clone().into())
+}
+
+pub(super) fn genesis_balances(owner: Address, v2: bool) -> NodeResult<(u128, u128)> {
+    token::balances(genesis_snapshot()?, &owner, v2)
+}
+
 /// Metadata reads can run against a verified header without a contract state snapshot.
 pub(super) fn query(
     contract: Address,
@@ -278,26 +308,9 @@ pub(super) fn query(
     if !metadata && !genesis_read {
         return Err("local VM requires verified execution state for this native call".into());
     }
-    let mut c = Context {
-        network: network(),
-        height,
-        time,
-        preexec: true,
-        witnesses: BTreeSet::new(),
-        caller: None,
-        destroyed: BTreeMap::new(),
-        gas: None,
-        tx_hash: None,
-        events: Vec::new(),
-        cross_hashes: Vec::new(),
-    };
+    let mut c = query_context(height, time);
     let mut state = if genesis_read {
-        static GENESIS: std::sync::OnceLock<Result<Storage, String>> = std::sync::OnceLock::new();
-        GENESIS
-            .get_or_init(|| genesis_storage(&mut c).map_err(|e| e.to_string()))
-            .as_ref()
-            .map_err(|e| e.to_owned())?
-            .clone()
+        genesis_snapshot()?.clone()
     } else {
         Storage::new()
     };

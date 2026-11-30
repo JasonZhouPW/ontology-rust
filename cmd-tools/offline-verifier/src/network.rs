@@ -26,7 +26,7 @@ pub struct Network {
     pub destroyed: u32,
     pub ontfs: u32,
     pub holder_deadline: u32, // Absolute block timestamp (UTC).
-    state_tree: u32,
+    pub(crate) state_tree: u32,
     last_old_opcode: u32,
     last_old_gas: u32,
     deprecate_api: u32,

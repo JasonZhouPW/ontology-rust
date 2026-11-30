@@ -31,6 +31,13 @@ fn decode_balance(raw: &[u8]) -> NodeResult<u128> {
 fn balance(s: &Storage, k: &[u8]) -> NodeResult<u128> {
     s.get(k).map(|b| decode_balance(b)).unwrap_or(Ok(0))
 }
+pub(super) fn balances(s: &Storage, owner: &Address, v2: bool) -> NodeResult<(u128, u128)> {
+    let unit = if v2 { 1 } else { SCALE };
+    Ok((
+        balance(s, &account(ONT, owner))? / unit,
+        balance(s, &account(ONG, owner))? / unit,
+    ))
+}
 fn put(s: &mut Storage, k: Vec<u8>, n: u128) -> NodeResult<()> {
     let raw = if n.is_multiple_of(SCALE) {
         item(0, &u64::try_from(n / SCALE)?.to_le_bytes())

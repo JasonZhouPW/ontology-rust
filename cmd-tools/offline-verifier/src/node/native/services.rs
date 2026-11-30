@@ -138,26 +138,9 @@ pub(super) fn invoke(
 }
 
 pub(super) fn valid_did(did: &[u8]) -> bool {
-    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let Some(digits) = did.strip_prefix(b"did:ont:") else {
-        return false;
-    };
-    let mut bytes = [0u8; 25];
-    for d in digits {
-        let Some(index) = ALPHABET.iter().position(|v| v == d) else {
-            return false;
-        };
-        let mut carry = index as u16;
-        for byte in bytes.iter_mut().rev() {
-            carry += u16::from(*byte) * 58;
-            *byte = carry as u8;
-            carry >>= 8;
-        }
-        if carry != 0 {
-            return false;
-        }
-    }
-    bytes[0] != 0 && crate::hash(&bytes[..21])[..4] == bytes[21..]
+    did.strip_prefix(b"did:ont:")
+        .and_then(super::super::projection::decode_checked)
+        .is_some()
 }
 
 type Params = Vec<(Vec<u8>, Vec<u8>)>;

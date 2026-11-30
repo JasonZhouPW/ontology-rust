@@ -1,10 +1,47 @@
 # Rust 本地节点开发说明
 
-Rust 节点默认使用 Ontology 主网，启动时可用 `--network polaris` 选择测试网。两网均内置创世块，也支持指定可信锚点，支持回环节点发现、VBFT 跟随验证、持久化交易池和 WASM 合约预执行。区块导入、网络同步和交易入池复用 Rust 解码及验签代码，运行时无需 Go 进程。通过 `node` 子命令操作。[命令入口](../../cmd-tools/offline-verifier/src/node/mod.rs)
+Rust 节点默认使用 Ontology 主网，启动时可用 `--network polaris` 选择测试网。两网均内置创世块，也支持指定可信锚点，支持 Ontology TCP 节点发现、回环 HTTP 同步、VBFT 跟随验证、持久化交易池和 WASM 合约预执行。区块导入、网络同步和交易入池复用 Rust 解码及验签代码，运行时无需 Go 进程。通过 `node` 子命令操作。[命令入口](../../cmd-tools/offline-verifier/src/node/mod.rs)
+
+## TCP 同步、VBFT 跟随和交易池（2026-11-30）
+
+默认启动只监听本地客户端接口。以下命令在 `cmd-tools/offline-verifier` 下的两个终端运行，分别使用新库。第二个节点通过 Ontology TCP 连接第一个节点。两个节点都从内置创世启动。要测试有高度差的节点，可先用 `node import` 将相应网络的已有连续样本导入第一个库。
+
+```sh
+./target/release/ont-offline-verify node serve /tmp/ont-peer-a.redb 127.0.0.1:0 --p2p 127.0.0.1:22038
+./target/release/ont-offline-verify node serve /tmp/ont-peer-b.redb 127.0.0.1:0 --p2p 127.0.0.1:0 --p2p-seed 127.0.0.1:22038
+```
+
+| 功能 | 当前实现与边界 |
+|---|---|
+| TCP 发现 | `--p2p` 显式选择监听地址，`--p2p-seed` 可重复指定 IP 和端口。按网络 magic、双 SHA-256 校验和及长度校验消息。支持 Go 旧版兼容握手、地址交换、心跳和重连。会话总数上限 16，待拨号队列上限 64。运行 `node p2p-key` 可生成符合 Go 18 位工作量条件的 P-256 路由公钥，使用 `--p2p-key HEX` 在重启后复用。同支持新版握手的对端交换 `updatekadid`，校验公钥与 nonce，再通过 `findnode/findnodeack` 查询邻居。应答按目标 ID 的 XOR 距离，从已连接节点中选择最多三个地址。 |
+| 区块与 VBFT | 通过 `getheaders` 定位连续区块，通过 `getdata` 按哈希下载。按已提交父块的委员会检查记账人、证书和 VRF，换届与区块原子提交。下一高度的 VBFT commit 消息须通过外层身份签名、提交者及所附背书签名验证，随后可触发下载。该消息本身不能推进账本。主动提案、投票、视图切换及防双签日志尚未实现。 |
+| 状态承诺 | 状态树启用后要求收到非零 StateMerkleRoot，并比较内置检查点。若附跨链消息，核对父高度、版本和记账人签名。普通高度的执行根、跨链状态根仍需 VM 执行重算。当前只向其他节点供应状态树启用前的区块；启用后的区块请求返回 `notfound`。 |
+| 交易池 | CLI、REST、WS、Ontology RPC、Ethereum RPC 与 TCP 共用入池逻辑。Gas 价格门槛采用 Go 默认 500，普通交易 Gas 下限 20,000，部署下限 20,000,000，EIP-155 上限 15,000,000。同付款人、同 nonce 的新价格须严格大于旧价格乘 101 再整除 100。区块确认时，在同一 redb 事务中移除已消费 nonce 及以下的待处理交易。尚未按普通区块执行后的余额、链上 nonce 或治理 gasPrice 做完整有状态准入。 |
+| 账本升级 | schema 5 为待处理 EIP-155 增加付款人和 nonce 联合索引。旧池按原入池顺序重建索引，按替换规则保留交易，同步更新字节计数。升级及入池替换都使用单一持久事务，`node check` 校验索引和池内容。 |
+
+本机 ARM64 使用临时 redb 和回环端口，所有区块来自仓库内已固定的样本。
+
+- Go 在本地执行创世至高度 96。Rust 通过 Go TCP 握手、请求并提交后续 96 块，逐高度核对块哈希和交易顺序。换方向连接后，Go 可读取 Rust 返回的区块头与区块。分别使用旧握手和带身份交换的握手运行同一套 96 块对照。
+- 两个 Rust 节点通过 TCP 同步高度 183 的换届块及 184 的继任委员会签名块。三个 Rust 节点通过 DHT 地址查询发现其他节点，并传播同一笔已签名 EIP-155 交易。重启后仍可读到待处理交易。
+- 创世和高度 6 分别对照初始 ONT 账户、ONG 储备账户及空地址的 Ontology RPC、REST、WS、GraphQL 和 Ethereum RPC 结果。高度 7 纳入创世后第一笔交易，余额接口返回状态不可用。通用 API 回归另覆盖 60 个固定区块、6,475 笔交易，其中 14 个 Ethereum RPC 交易对象与 Go 相同。
+
+Rust 独立构建只需要该项目和 Cargo 依赖。Go 差分命令需在对应的 Ontology Go 源码树内运行。
+
+```sh
+cargo test --release --locked
+cargo build --release --locked
+work=$(mktemp -d)
+python3 -B build_native_reference.py "$work/go-ref" --test-genesis-sync --test-native
+python3 -B test_api.py "$work/go-ref"
+python3 -B test_local_node.py
+python3 -B test_node_features.py
+```
+
+[TCP 实现](../../cmd-tools/offline-verifier/src/node/p2p/mod.rs) · [Go TCP 对照](../../cmd-tools/offline-verifier/reference/p2p_test.go) · [接口对照](../../cmd-tools/offline-verifier/reference/api_test.go)
 
 ## 双网硬分叉与 native 合约实现（2026-11-30）
 
-`--network mainnet|polaris` 位于 `node` 之前。网络选择同时作用于区块验签、交易池、VBFT、检查点、native 方法注册和相关 RPC。新 redb 账本在首次提交时一并保存 schema 4 和网络 ID；原型的 v1–v3 账本按原有主网解释。选错网络时打开失败。各分叉的具体数值和比较条件见下文「Polaris 与主网的分叉高度」。`node forks` 可以显示指定块上的生效条件，在检查点高度另列出 Go 固定的三种哈希。当前区块路径验证区块头哈希与 BlockRoot，执行 StateMerkleRoot 等待完整执行层。[Rust 网络配置](../../cmd-tools/offline-verifier/src/network.rs) · [账本打开与提交](../../cmd-tools/offline-verifier/src/node/store.rs)
+`--network mainnet|polaris` 位于 `node` 之前。网络选择同时作用于区块验签、交易池、VBFT、检查点、native 方法注册和相关 RPC。新 redb 账本在首次提交时一并保存 schema 5 和网络 ID；原型的 v1–v3 账本按原有主网解释。选错网络时打开失败。各分叉的具体数值和比较条件见下文「Polaris 与主网的分叉高度」。`node forks` 可以显示指定块上的生效条件，在检查点高度另列出 Go 固定的三种哈希。当前区块路径验证区块头哈希与 BlockRoot，执行 StateMerkleRoot 等待完整执行层。[Rust 网络配置](../../cmd-tools/offline-verifier/src/network.rs) · [账本打开与提交](../../cmd-tools/offline-verifier/src/node/store.rs)
 
 | 合约 | 已接入 Rust 的执行范围 |
 |---|---|
@@ -66,20 +103,21 @@ curl -s -H 'Content-Type: application/json' -d '{"query":"{ getBlockByHeight(hei
 | `getblock`、`getblocktxsbyheight`、`getrawtransaction`、`getblockheightbytxhash` | 支持原始字节、完整 JSON 和按原顺序的交易哈希。REST 默认返回对象，指定 `raw=1` 返回 hex。Ontology RPC 默认返回 hex，第二参数传数字 1 返回对象。区块哈希和交易哈希分别走索引。 |
 | `getmerkleproof` | 以交易所在区块的交易根为叶，返回到当前区块根的证明。从创世建库时增量维护子树，读取时检查路径与承诺根。Go 创世头的 BlockRoot 为零，使用其历史格式。非零高度锚点缺少前缀，返回错误。 |
 | `getnetworkid`、`getversion` | 主网 ID 为 1，客户端版本返回实际的 Rust 构建标识。 |
-| `getconnectioncount`、`getsyncstatus` | 返回本地高度、最近一次同步轮次中成功响应的 peer 数及其中的最高高度。无 peer 时后两项均为 0。Rust 当前采用回环 HTTP 发现，Go 正式节点统计 P2P 连接。 |
+| `getconnectioncount`、`getsyncstatus` | 返回本地高度、最近一次同步轮次中成功响应的 peer 数及其中的最高高度。无 peer 时后两项均为 0。统计包含已握手的 TCP 会话和可选回环 HTTP 对端。 |
 | `getmempooltxcount`、`getmempooltxhashlist`、`getmempooltxstate` | 读取本机交易池。Go 的哈希列表在 JSON 中编码为每项 32 个整数。Rust 同步验签，待验证队列计数为 0，状态只列实际完成的 stateless 校验。 |
-| `sendrawtransaction` | REST、RPC、WS 均可提交。重复入池幂等。Go 的余额、nonce、预执行、广播及细分拒绝码仍有差异。请求预执行会明确报错，交易不会入池。 |
+| `sendrawtransaction` | REST、RPC、WS 均可提交。重复入池幂等。链上余额、已执行账户 nonce、预执行及细分拒绝码仍有差异。TCP 支持交易广播。请求预执行会明确报错，交易不会入池。 |
 | `getgasprice` | 按 Go 的 101 个高度窗口寻找最近非空块并取交易 gas 价格的整数均值。需回退到治理状态及节点 gas 配置时返回错误。 |
 | REST `getallapi`、WS `heartbeat`、`getsessioncount`、`subscribe` | REST 返回实际登记的 GET 路由。每个 WS 会话可订阅已提交区块原文、区块 JSON 和交易哈希列表。超过 256 块积压时关闭会话，客户端可按最后收到的高度补查。请求订阅执行事件返回错误。 |
-| `getbalance`、`getbalancev2`、`getbalancesv2`、`getoep4balance`、`getallowance`、`getallowancev2`、`getunboundong`、`getgrantong` | 待原生执行层从创世重放 ONT、ONG、授权与合约状态。 |
+| `getbalance`、`getbalancev2`、RPC `getbalancesv2` | 支持固定创世及其后连续空块。一次读取固定高度，批量查询保留地址顺序及重复项。后继区块含交易时返回执行状态不可用。 |
+| `getoep4balance`、`getallowance`、`getallowancev2`、`getunboundong`、`getgrantong` | 待原生执行层从创世重放 ONT、ONG、授权与合约状态。 |
 | `getstorage`、`getcontractstate`、`getsmartcodeevent` | 待实现可提交的 NeoVM/WASM 执行状态、合约注册表和每笔执行通知。现有 WASM 命令只能预执行其支持的只读调用。 |
 | `getcrosschainmsg`、`getcrossstatesproof`、`getcrossstatesleafhashes` | 待持久化跨链执行结果、消息签名及专用证明树。 |
 
-标准 REST 路径可查询 `GET /api/v1`。例如 `/api/v1/block/details/hash/{hash}`、`/api/v1/transaction/{hash}`、`/api/v1/block/height/txhash/{hash}` 与 `/api/v1/merkleproof/{hash}`。RPC 错误保留 Ontology 的数字 `error`、`desc` 和 `result`。未知方法使用 Go 的 42001 / -32601 信封。Rust 对部分越界数值、超限请求及错误类型采用严格解析。全量 Go 错误字符串兼容仍待验证。[Go REST 注册表](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/http/restful/restful/server.go) · [Go RPC 注册表](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/http/jsonrpc/rpc_server.go) · [Rust 分发](../../cmd-tools/offline-verifier/src/node/api.rs)
+标准 REST 路径可查询 `GET /api/v1`。例如 `/api/v1/block/details/hash/{hash}`、`/api/v1/transaction/{hash}`、`/api/v1/block/height/txhash/{hash}` 与 `/api/v1/merkleproof/{hash}`。RPC 错误保留 Ontology 的数字 `error`、`desc` 和 `result`。未知方法使用 Go 的 42001 / -32601 信封。Rust 对部分越界数值、超限请求及错误类型采用严格解析。全量 Go 错误字符串兼容仍待验证。[Go REST 注册表](../../http/restful/restful/server.go) · [Go RPC 注册表](../../http/jsonrpc/rpc_server.go) · [Rust 分发](../../cmd-tools/offline-verifier/src/node/api.rs)
 
 ### GraphQL 与 Ethereum RPC
 
-GraphQL 直接加载 Go 仓库的 SDL，由 Rust GraphQL 引擎执行字段选择、别名、变量和片段。支持 `getBlockByHeight`、`getBlockByHash`、`getBlockHash`、`getTx`。保留 Go 的 `Uint64` 十进制字符串和交易 gas 字段的 uint32 转换。Go 的 TxType 枚举仅定义四种 Neo/WASM 类型；查询 EIP-155 的 txType 或 payload 会返回 GraphQL 错误。`getBalance` 已在 schema 中声明，当前返回执行状态不可用。[Go schema](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/http/graphql/schema/schema.graphql) · [Rust 解析与字段映射](../../cmd-tools/offline-verifier/src/node/graphql.rs)
+GraphQL 加载随 Rust 源码交付的 Go SDL 副本，由 Rust GraphQL 引擎执行字段选择、别名、变量和片段。支持 `getBlockByHeight`、`getBlockByHash`、`getBlockHash`、`getTx`。保留 Go 的 `Uint64` 十进制字符串和交易 gas 字段的 uint32 转换。Go 的 TxType 枚举仅定义四种 Neo/WASM 类型；查询 EIP-155 的 txType 或 payload 会返回 GraphQL 错误。`getBalance` 与余额 RPC 使用同一已知状态高度。[Go schema](../../http/graphql/schema/schema.graphql) · [Rust 解析与字段映射](../../cmd-tools/offline-verifier/src/node/graphql.rs)
 
 | Ethereum 方法 | Rust 行为及依赖 |
 |---|---|
@@ -88,10 +126,11 @@ GraphQL 直接加载 Go 仓库的 SDL，由 Rust GraphQL 引擎执行字段选�
 | `eth_getTransactionByHash`、`eth_pendingTransactions`、`eth_pendingTransactionsByHash`、`eth_sendRawTransaction`、`eth_gasPrice` | 已确认的 EIP-155 交易包含发送方、块内序号、以 wei 表示的价格和签名。提交和 gas 价格回退具有上表所述的执行状态限制。Rust 的 pending 查询读取其持久化池，Go 的对应方法读取仍在验证的队列，交易可见的时间窗口有差异。 |
 | `eth_getBlockByHash/ByNumber` | 支持 Go 新建主网库开始存储 Bloom 之前的区块，以及其后的纯原生交易区块。Go 仅从 EIP-155 receipt 生成块 Bloom；到达 Bloom 索引高度且块内含 EIP-155 时，明确返回缺少收据错误。按 Go 当前枚举约定，`"0x0"`、`"latest"`、`"pending"` 均指向链尖，`"earliest"` 取高度 1，创世块可按哈希查询。 |
 | 按块及下标查 uncle、`eth_sign`、`eth_sendTransaction`、`eth_getProof` | 合法参数的 uncle 查询按 Go 返回 null；后三个方法按原版返回“不支持”错误。按块及下标查交易仍待实现。 |
-| `eth_getBalance`、`eth_getStorageAt`、`eth_getCode`、`eth_getTransactionCount`、`eth_call`、`eth_estimateGas` | 待实现原生 EVM 账户、状态存储与执行。 |
+| `eth_getBalance`、`eth_getStorageAt`、`eth_getCode`、`eth_getTransactionCount` | 在创世及后续连续空块读取当前 ONG 最小单位余额与空 EVM 账户。其后返回 -32000。 |
+| `eth_call`、`eth_estimateGas` | 待实现原生 EVM 执行。 |
 | 交易收据、交易日志、日志筛选器、区块与交易筛选器、Ethereum 订阅、`debug_traceCall` | 待补日志索引、筛选器生命周期与 EVM tracing。 |
 
-普通应用未实现的方法返回协议错误。余额、日志和收据不能从区块字节可靠推出。后续接入执行层时，区块、执行写集、成功或回滚的结果、收据和执行高度须在同一个持久化事务中发布。对照前应先检查两端执行至同一高度，再比较相应硬分叉两侧的状态查询和预执行结果。[Go Ethereum API](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/http/ethrpc/eth/api.go) · [Rust Ethereum RPC](../../cmd-tools/offline-verifier/src/node/eth_api.rs)
+普通应用未实现的方法返回协议错误。余额、日志和收据不能从区块字节可靠推出。后续接入执行层时，区块、执行写集、成功或回滚的结果、收据和执行高度须在同一个持久化事务中发布。对照前应先检查两端执行至同一高度，再比较相应硬分叉两侧的状态查询和预执行结果。[Go Ethereum API](../../http/ethrpc/eth/api.go) · [Rust Ethereum RPC](../../cmd-tools/offline-verifier/src/node/eth_api.rs)
 
 ### 本机对照与重跑
 
@@ -185,7 +224,7 @@ DB_DIR=$(mktemp -d)
 
 ## 验证与持久化
 
-1. `init DB` 导入内置的 4,000 字节创世块，并重算区块头哈希和交易 Merkle 根。在同一个事务里写入高度 0、10 笔系统交易的索引和初始 7 席 VBFT 委员会。固定主网创世哈希为 `1b8fa7f242d0eeb4395f89cbb59e4c29634047e33245c4914306e78a88e14ce5`。只有与内置字节完全相同的创世块可使用创世无签名规则。原始样本已与当前 Go 的主网构造器逐字节比对；Rust 运行时无需下载创世块。显式使用 `init DB HEIGHT HASH FILE` 可从其他受信锚点启动。已有库不能通过重复初始化更换锚点。[Go 创世块构造](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/core/genesis/genesis.go) · [主网历史样本来源](https://dappnode1.ont.io:10334/api/v1/block/details/height/0?raw=1)
+1. `init DB` 导入内置的 4,000 字节创世块，并重算区块头哈希和交易 Merkle 根。在同一个事务里写入高度 0、10 笔系统交易的索引和初始 7 席 VBFT 委员会。固定主网创世哈希为 `1b8fa7f242d0eeb4395f89cbb59e4c29634047e33245c4914306e78a88e14ce5`。只有与内置字节完全相同的创世块可使用创世无签名规则。原始样本已与当前 Go 的主网构造器逐字节比对；Rust 运行时无需下载创世块。显式使用 `init DB HEIGHT HASH FILE` 可从其他受信锚点启动。已有库不能通过重复初始化更换锚点。[Go 创世块构造](../../core/genesis/genesis.go) · [主网历史样本来源](https://dappnode1.ont.io:10334/api/v1/block/details/height/0?raw=1)
 2. 导入和同步共用 Rust 区块验证入口，检查支持的头签名、交易签名、重复交易和交易 Merkle 根。同步会先比对本地 tip 与上游同高度哈希，然后检查每个返回区块的高度、父哈希和内容。遇到断档或冲突会停止本轮写入。
 3. 每个区块在独立的 redb 写事务中与其交易索引一起提交。索引保存交易哈希、高度、原始区块内偏移和长度。tip 直接取最后一个已提交区块，进程中断后可继续。批量导入中途失败时，此前已提交的完整区块保留。[存储实现](../../cmd-tools/offline-verifier/src/node/store.rs)
 4. 同一高度、相同原始字节可重复导入；同高度字节冲突会报错。初始化已有库只接受其原始锚点。数据库用 redb 表名、类型和 schema 版本识别。
@@ -212,7 +251,7 @@ DB="$DB_DIR/vbft.db"
 
 自定义锚点模式下，调用者分别信任锚点哈希和配置块头哈希，Rust 检查锚点指向的配置高度。认证导入会检查连续的父哈希、递增的时间戳和上一块生效的委员会。在主网高度 20,000,000 前，Go 要求至少 `C+1` 个有效签名，允许同一公钥提供不同签名字节；从该高度起，要求至少 `N - (N-1)/3` 名不同签名人。两条路径都会逐个验证签名。
 
-Go 的历史账本同步以区块头证书为依据。Rust 还使用提议者公钥、当前高度和上一块 VRF 值验证证明。创世时期的 Go 依赖 `ontology-crypto v0.9`，使用基于 SHA-512 的 P-256 VRF；近期证明使用基于 SHA-256 的实现。为兼容历史区块，原型在旧票数规则期间接受这两种可验证的证明，新票数规则期间只接受近期格式。这里的兼容范围描述跟随端读取历史证书的行为；早期提案软件切换 VRF 的精确高度尚未确定。[Go 账本验证](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/core/store/ledgerstore/ledger_store.go) · [Go 提案验证](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/consensus/vbft/service.go) · [Rust 验证](../../cmd-tools/offline-verifier/src/node/vbft.rs)
+Go 的历史账本同步以区块头证书为依据。Rust 还使用提议者公钥、当前高度和上一块 VRF 值验证证明。创世时期的 Go 依赖 `ontology-crypto v0.9`，使用基于 SHA-512 的 P-256 VRF；近期证明使用基于 SHA-256 的实现。为兼容历史区块，原型在旧票数规则期间接受这两种可验证的证明，新票数规则期间只接受近期格式。这里的兼容范围描述跟随端读取历史证书的行为；早期提案软件切换 VRF 的精确高度尚未确定。[Go 账本验证](../../core/store/ledgerstore/ledger_store.go) · [Go 提案验证](../../consensus/vbft/service.go) · [Rust 验证](../../cmd-tools/offline-verifier/src/node/vbft.rs)
 
 定期换届时，旧委员会验证配置变更块，块内须为 Go 按该高度构造的唯一 `commitDpos` 系统交易。区块、交易索引和新委员会在同一 redb 事务中提交；下一高度使用新配置。配置来自已获法定签名的块头。节点尚不能从治理合约状态独立推导选举结果，也不持有共识私钥或参与提案、投票、超时换轮和出块。历史固定样本的原始字节取自 dappnode1，区块头哈希另用 dappnode2 核对，两者属同一运营方。本机测试从文件读取。[配置块原文](https://dappnode1.ont.io:10334/api/v1/block/details/height/21045689?raw=1) · [配置块哈希](https://dappnode2.ont.io:10334/api/v1/block/hash/21045689)
 
@@ -239,31 +278,31 @@ VM_DIR=$(mktemp -d)
 
 ## Native 合约、金额边界与 VM 安全检查（2026-11-30）
 
-以下为本轮实现前的检查记录。Go 基线为 `fd2b069f`。生产入口注册 11 类 native 合约：ONT、ONG、OntID、GlobalParams、Auth、Governance、HeaderSync、CrossChainManager、LockProxy、OntFS 和 System。各合约开放的方法受高度影响。当时 Rust 完整实现的状态机为 **0/11**。当时的原型可以验证交易签名、识别部分治理交易并查询已存区块，无法据此验证扣款、到账、授权额度、ONG 释放、合约事件或执行状态根。NeoVM 和 EVM 的完整状态执行也尚未接入。[Go 注册入口](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/init/init.go) · [Rust VBFT](../../cmd-tools/offline-verifier/src/node/vbft.rs)
+以下为本轮实现前的检查记录。Go 基线为 `fd2b069f`。生产入口注册 11 类 native 合约：ONT、ONG、OntID、GlobalParams、Auth、Governance、HeaderSync、CrossChainManager、LockProxy、OntFS 和 System。各合约开放的方法受高度影响。当时 Rust 完整实现的状态机为 **0/11**。当时的原型可以验证交易签名、识别部分治理交易并查询已存区块，无法据此验证扣款、到账、授权额度、ONG 释放、合约事件或执行状态根。NeoVM 和 EVM 的完整状态执行也尚未接入。[Go 注册入口](../../smartcontract/service/native/init/init.go) · [Rust VBFT](../../cmd-tools/offline-verifier/src/node/vbft.rs)
 
 ### 合约转账与历史整数截断
 
 | 处理路径 | 当前 Go 源码及本地核验范围 |
 |---|---|
-| ONT 旧版 `transfer` | 主网高度 **≤ 17,370,000** 对非负金额保留历史低 64 位解码。**17,370,001** 起以 `IsUint64` 检查完整值，超范围即返回错误，整批解码成功才进入扣款逻辑。历史修复提交为 `86738c44`。这个兼容开关属于 ONT 旧版转账，不能推广至所有方法。[高度定义](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/common/constants/constants.go) · [调用入口](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/ont/ont.go) · [数值解码](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/utils/serialization.go) |
-| ONG 旧版转账、授权与代扣 | 当前源码中，ONG 旧版 `transfer` 以及 ONT、ONG 的旧版 `approve`、`transferFrom` 走严格金额解码。代扣还要核对见证、扣减授权和发送方余额。[ONT 金额结构](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/ont/states.go) · [ONG 入口](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/ong/ong.go) · [余额和授权更新](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/ont/utils.go) |
-| V2 转账 | 使用非负大整数表示最小单位。ONT、ONG 分别检查本币供应上限，同一个金额用于发送方减账与收款方加账。余额不足时减法返回错误。整币和小数在存储与事件中采用不同表示，跨实现对照须统一到最小单位。[金额类型](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/core/states/native_token_balance.go) · [V2 解码](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/ont/states.go) |
-| 失败与提交 | Go 的 Invoke 入口在合约成功后提交业务缓存并发布合约事件。失败交易仍可能按规则收取 Gas。原生嵌套调用出错时，输入、通知、跨链哈希和上下文的恢复有独立的高度规则，主网 20,770,894 起执行相应清理。[交易处理](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/core/store/ledgerstore/tx_handler.go) · [原生调用上下文](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/native_service.go) |
+| ONT 旧版 `transfer` | 主网高度 **≤ 17,370,000** 对非负金额保留历史低 64 位解码。**17,370,001** 起以 `IsUint64` 检查完整值，超范围即返回错误，整批解码成功才进入扣款逻辑。历史修复提交为 `86738c44`。这个兼容开关属于 ONT 旧版转账，不能推广至所有方法。[高度定义](../../common/constants/constants.go) · [调用入口](../../smartcontract/service/native/ont/ont.go) · [数值解码](../../smartcontract/service/native/utils/serialization.go) |
+| ONG 旧版转账、授权与代扣 | 当前源码中，ONG 旧版 `transfer` 以及 ONT、ONG 的旧版 `approve`、`transferFrom` 走严格金额解码。代扣还要核对见证、扣减授权和发送方余额。[ONT 金额结构](../../smartcontract/service/native/ont/states.go) · [ONG 入口](../../smartcontract/service/native/ong/ong.go) · [余额和授权更新](../../smartcontract/service/native/ont/utils.go) |
+| V2 转账 | 使用非负大整数表示最小单位。ONT、ONG 分别检查本币供应上限，同一个金额用于发送方减账与收款方加账。余额不足时减法返回错误。整币和小数在存储与事件中采用不同表示，跨实现对照须统一到最小单位。[金额类型](../../core/states/native_token_balance.go) · [V2 解码](../../smartcontract/service/native/ont/states.go) |
+| 失败与提交 | Go 的 Invoke 入口在合约成功后提交业务缓存并发布合约事件。失败交易仍可能按规则收取 Gas。原生嵌套调用出错时，输入、通知、跨链哈希和上下文的恢复有独立的高度规则，主网 20,770,894 起执行相应清理。[交易处理](../../core/store/ledgerstore/tx_handler.go) · [原生调用上下文](../../smartcontract/service/native/native_service.go) |
 
-**本机 ARM64 回归。** 严格数值解码覆盖负数、零、1、最大 `uint64` 及更大整数。另一个测试经 Go NeoVM 和账本 Invoke 入口执行普通 ONT 批量转账，两个账户初始余额为 7 和 3。转 4 再转 2 后，重新读取账本得到 1 和 9，两个转账事件分别记录 4 和 2。转 4 再转 4 时第二笔余额不足，账本读回 7 和 3，失败回执无转账事件。测试使用内存账本、零 Gas 价格、预置签名人和创世时间戳，以单独验证代币记账。历史攻击交易及调用方合约内部记账未重放。原 Go 工作区测试 `smartcontract/service/native/utils/serialization_test.go` · [账本转账与回滚测试](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/testsuite/ont_suite_test.go)
+**本机 ARM64 回归。** 严格数值解码覆盖负数、零、1、最大 `uint64` 及更大整数。另一个测试经 Go NeoVM 和账本 Invoke 入口执行普通 ONT 批量转账，两个账户初始余额为 7 和 3。转 4 再转 2 后，重新读取账本得到 1 和 9，两个转账事件分别记录 4 和 2。转 4 再转 4 时第二笔余额不足，账本读回 7 和 3，失败回执无转账事件。测试使用内存账本、零 Gas 价格、预置签名人和创世时间戳，以单独验证代币记账。历史攻击交易及调用方合约内部记账未重放。[整数边界测试](../../smartcontract/service/native/utils/serialization_test.go) · [账本转账与回滚测试](../../smartcontract/service/native/testsuite/ont_suite_test.go)
 
 ### 资金释放和 VM 资源
 
-- **ONG 释放。** 检查了 ONT 转账触发的释放区间和已领取时间偏移更新。Go 的 `native/utils` 和 `native/testsuite` 既有用例覆盖截止点、分段累计、治理释放及 V2。当时仅运行 Go 测试。本轮新增的两网释放截止点差分见下文；跨块持久化防重领仍待验证。[释放计算](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/utils/unbind_ong.go) · [释放测试](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/utils/unbind_ong_test.go)
-- **Rust 交易池。** 入池和检查持久化待处理交易时以 `checked_mul` 验证 `GasLimit × GasPrice`，与 Go 的乘积范围检查对齐。该规则不参与历史区块解码。合约转账金额由执行层另行解释。[Go 入池](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/txnpool/proc/txnpool_actor.go) · [Rust 入池](../../cmd-tools/offline-verifier/src/node/store.rs)
+- **ONG 释放。** 检查了 ONT 转账触发的释放区间和已领取时间偏移更新。Go 的 `native/utils` 和 `native/testsuite` 既有用例覆盖截止点、分段累计、治理释放及 V2。当时仅运行 Go 测试。本轮新增的两网释放截止点差分见下文；跨块持久化防重领仍待验证。[释放计算](../../smartcontract/service/native/utils/unbind_ong.go) · [释放测试](../../smartcontract/service/native/utils/unbind_ong_test.go)
+- **Rust 交易池。** 入池和检查持久化待处理交易时以 `checked_mul` 验证 `GasLimit × GasPrice`，与 Go 的乘积范围检查对齐。该规则不参与历史区块解码。合约转账金额由执行层另行解释。[Go 入池](../../txnpool/proc/txnpool_actor.go) · [Rust 入池](../../cmd-tools/offline-verifier/src/node/store.rs)
 - **Rust 只读 WASM。** 宿主读取先扣本地 fuel 并验证线性内存范围，SHA-256 直接读取已检查的切片。写入输入时先验证目标范围。实测内存边界、fuel 耗尽，以及同一进程中真实 stONT 合约的状态查询报错后再次调用 `name` 成功。该测试覆盖调用隔离，未测长期内存泄漏。fuel 限额只约束计量范围内的执行，部署解析和整个进程的资源消耗还需单独评估。部署路径依赖的 `parity-wasm` 已由维护者弃用，更换解析器前需要历史接受与拒绝样本对照。[Rust 宿主接口与测试](../../cmd-tools/offline-verifier/src/node/vm.rs) · [RustSec 维护状态](https://rustsec.org/advisories/RUSTSEC-2022-0061.html)
-- **Go VM 与其他历史路径。** 本机通过 `vm/neovm`、`vm/neovm/types`、`vm/evm`、`native/ont`、`native/utils` 及 `native/testsuite` 的测试。最后一个包使用临时 Go overlay 禁用仓库附带的 x86_64 WASM JIT，以原生 ARM64 运行 NeoVM 与 native 逻辑。JIT 未测。另查到 OntFS 旧费用公式使用固定宽度乘法，其普通方法在主网 20,770,894 起停用，历史执行仍需逐高度对照。[旧费用公式](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/ontfs/fee_calc.go) · [OntFS 注册门槛](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/ontfs/init.go)
+- **Go VM 与其他历史路径。** 本机通过 `vm/neovm`、`vm/neovm/types`、`vm/evm`、`native/ont`、`native/utils` 及 `native/testsuite` 的测试。最后一个包使用临时 Go overlay 禁用仓库附带的 x86_64 WASM JIT，以原生 ARM64 运行 NeoVM 与 native 逻辑。JIT 未测。另查到 OntFS 旧费用公式使用固定宽度乘法，其普通方法在主网 20,770,894 起停用，历史执行仍需逐高度对照。[旧费用公式](../../smartcontract/service/native/ontfs/fee_calc.go) · [OntFS 注册门槛](../../smartcontract/service/native/ontfs/init.go)
 
 Rust release 单测 18 项通过，另通过只读 WASM 的 CLI 测试、格式检查及 Clippy。仍需用同一批主网交易对照 Rust 与 Go 的业务成功或失败、扣款与到账、调用合约自身记账、授权、费用、事件和执行状态根，尤其要覆盖 17,370,000 两侧。当前结果只支持将 Rust 作为区块与签名验证原型。
 
 ## Go actor 与 Rust 同步路径
 
-Go 的 VBFT 取池和提案验交易调用 `RequestFuture` 后立即等待 `Result()`，调用者超时上限为 10 秒。交易池 actor 在同一消息处理路径等待验证结果。需要有状态验证但账本高度落后时，处理函数每秒检查一次账本高度；调用者超时不会取消这段循环，同一 actor 的后续消息可能继续排队。历史区块下载使用独立的 P2P 同步管理器，允许多个请求在途，按序调用 `ledger.AddBlock`。[共识取池](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/consensus/actor/actor.go#L35) · [等待账本高度](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/txnpool/proc/txnpool_server.go#L460) · [区块同步](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/p2pserver/protocols/block_sync/block_sync.go#L760)
+Go 的 VBFT 取池和提案验交易调用 `RequestFuture` 后立即等待 `Result()`，调用者超时上限为 10 秒。交易池 actor 在同一消息处理路径等待验证结果。需要有状态验证但账本高度落后时，处理函数每秒检查一次账本高度；调用者超时不会取消这段循环，同一 actor 的后续消息可能继续排队。历史区块下载使用独立的 P2P 同步管理器，允许多个请求在途，按序调用 `ledger.AddBlock`。[共识取池](../../consensus/actor/actor.go#L35) · [等待账本高度](../../txnpool/proc/txnpool_server.go#L460) · [区块同步](../../p2pserver/protocols/block_sync/block_sync.go#L760)
 
 2026-11-30 在 Apple M1 Pro 上对 Go 提交 `fd2b069f` 做单调用方微基准。池内保留一笔已验证交易，分别直接调用 `server.getTxPool(true, 10)` 和经真实交易池 actor 调用 `GetTxnPool(true, 10)`，每次检查返回了同一笔交易。关闭 Info 日志，每组运行五轮，以下为各轮平均耗时的中位数。
 
@@ -310,19 +349,19 @@ python3 -B bench_sync.py target/sync-benchmark/serial-59307ee8 \
 
 ## 主网硬分叉兼容范围
 
-核对基线为仓库内的 Go 提交 `fd2b069f`。当前 Rust 原型可复核受支持的区块、交易和签名，从可信锚点跟随部分主网历史。它还不能从创世重放并独立验证主网状态。以下高度以 Go 的主网配置为准。[主网常量](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/common/constants/constants.go) · [网络配置](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/common/config/config.go)
+核对基线为仓库内的 Go 提交 `fd2b069f`。当前 Rust 原型可复核受支持的区块、交易和签名，从可信锚点跟随部分主网历史。它还不能从创世重放并独立验证主网状态。以下高度以 Go 的主网配置为准。[主网常量](../../common/constants/constants.go) · [网络配置](../../common/config/config.go)
 
 | 规则 | 当前覆盖与证据 |
 |---|---|
-| 20,000,000，VBFT 区块头签名门槛 | Go 在此高度从 `C+1` 及旧的重复公钥处理切换到新法定人数和不同签名人。Rust 按待验区块高度选择新旧规则，单测覆盖 19,999,999 与 20,000,000 的票数及重复签名人策略，真实区块联调覆盖创世初期和新规则下的换届。尚未从创世连续追至这一分叉。[Go 区块头验证](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/core/store/ledgerstore/ledger_store.go#L483) |
+| 20,000,000，VBFT 区块头签名门槛 | Go 在此高度从 `C+1` 及旧的重复公钥处理切换到新法定人数和不同签名人。Rust 按待验区块高度选择新旧规则，单测覆盖 19,999,999 与 20,000,000 的票数及重复签名人策略，真实区块联调覆盖创世初期和新规则下的换届。尚未从创世连续追至这一分叉。[Go 区块头验证](../../core/store/ledgerstore/ledger_store.go#L483) |
 | 20,951,000，额外签名人 | Rust 按区块高度处理额外签名人声明与已验证地址集合。单测在激活前一块和激活块分别检查应接受、应拒绝的已签名交易；历史样本包含前一块、激活块和后一块。[Rust 边界测试](../../cmd-tools/offline-verifier/src/main.rs#L514) |
-| 交易池的升级过渡策略 | Go 在本地 tip 20,950,991 至 20,950,999 拒收多个签名组的交易，并在 tip 低于 13,920,000 时拒收 EIP-155 入池。Rust 已按已提交 tip 对新入池交易执行这两项规则，并按下一高度验证交易签名。入池策略和已打包区块的有效性需分别对照。[Go 入池策略](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/txnpool/proc/txnpool_actor.go#L152) · [Rust 入池路径](../../cmd-tools/offline-verifier/src/node/store.rs#L311) |
+| 交易池的升级过渡策略 | Go 在本地 tip 20,950,991 至 20,950,999 拒收多个签名组的交易，并在 tip 低于 13,920,000 时拒收 EIP-155 入池。Rust 已按已提交 tip 对新入池交易执行这两项规则，并按下一高度验证交易签名。入池策略和已打包区块的有效性需分别对照。[Go 入池策略](../../txnpool/proc/txnpool_actor.go#L152) · [Rust 入池路径](../../cmd-tools/offline-verifier/src/node/store.rs#L311) |
 | 执行与状态升级 | Rust native 调度使用实际高度停用旧合约，并按高度切换代币精度和 ONT 旧金额解码。状态哈希、NeoVM 指令、Gas 取整、完整治理和 EVM Prague 仍缺少全节点历史执行验证。 |
-| 主网检查点 | 在 20,942,351 和 20,951,014，Go 核对区块哈希、BlockRoot 和执行所得 StateMerkleRoot。Rust 在离线验块、导入、同步和离线查账入口均核对区块头哈希与 BlockRoot。创世起步的账本在提交每个后继块前还独立重算 BlockRoot。Rust 尚不能计算这两个高度的执行状态根。[Go 检查点](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/core/store/ledgerstore/checkpoint.go#L40) · [离线对照](../../cmd-tools/offline-verifier/compare.py#L12) |
+| 主网检查点 | 在 20,942,351 和 20,951,014，Go 核对区块哈希、BlockRoot 和执行所得 StateMerkleRoot。Rust 在离线验块、导入、同步和离线查账入口均核对区块头哈希与 BlockRoot。创世起步的账本在提交每个后继块前还独立重算 BlockRoot。Rust 尚不能计算这两个高度的执行状态根。[Go 检查点](../../core/store/ledgerstore/checkpoint.go#L40) · [离线对照](../../cmd-tools/offline-verifier/compare.py#L12) |
 
 ### Polaris 与主网的分叉高度
 
-下表取自 Go 基线 `fd2b069f` 的配置和实际调用条件。节点需先确定网络。主网 network ID 为 1，EIP-155 chain ID 为 58，Polaris 分别为 2 和 5851。Rust 启动时固定网络，创世块、chain ID、VBFT 门槛、入池策略、额外签名人和检查点均从所选配置读取。Polaris 已与 Go 比较创世块和初始代币分配，后继真实区块的连续重放尚待验证。[网络配置](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/common/config/config.go) · [协议常量](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/common/constants/constants.go)
+下表取自 Go 基线 `fd2b069f` 的配置和实际调用条件。节点需先确定网络。主网 network ID 为 1，EIP-155 chain ID 为 58，Polaris 分别为 2 和 5851。Rust 启动时固定网络，创世块、chain ID、VBFT 门槛、入池策略、额外签名人和检查点均从所选配置读取。Polaris 已与 Go 比较创世块和初始代币分配，后继真实区块的连续重放尚待验证。[网络配置](../../common/config/config.go) · [协议常量](../../common/constants/constants.go)
 
 | 规则 | 主网 | Polaris | Go 的生效条件 |
 |---|---:|---:|---|
@@ -341,9 +380,9 @@ python3 -B bench_sync.py target/sync-benchmark/serial-59307ee8 \
 | 账本检查点 | 20,942,351 / 20,951,014 | 2,643,676 | 仅该块核对区块哈希、BlockRoot 和执行 StateMerkleRoot |
 | ONG 持有人释放时间门槛（UTC） | 2020-07-07 00:00 | 2020-06-28 00:00 | 使用区块时间戳，不按区块高度换算 |
 
-Go 代码还有配置表以外的历史分支。治理在 414,100 切换部分方法，在高度大于 2,800,000 时改变提款处理，另有按治理 view 判断的条件。EVM 在高度恰好 13,920,628 且满足 Gas 调整条件时执行一次特殊退款。这些调用处没有按网络区分，是否触发要看相应链的交易和执行上下文。[治理实现](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/native/governance/governance.go) · [EVM 退款](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/smartcontract/service/evm/state_transition.go) · [检查点](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/core/store/ledgerstore/checkpoint.go)
+Go 代码还有配置表以外的历史分支。治理在 414,100 切换部分方法，在高度大于 2,800,000 时改变提款处理，另有按治理 view 判断的条件。EVM 在高度恰好 13,920,628 且满足 Gas 调整条件时执行一次特殊退款。这些调用处没有按网络区分，是否触发要看相应链的交易和执行上下文。[治理实现](../../smartcontract/service/native/governance/governance.go) · [EVM 退款](../../smartcontract/service/evm/state_transition.go) · [检查点](../../core/store/ledgerstore/checkpoint.go)
 
-本机 ARM64 分别加载两网 Go 配置，检查 Prague 生效前一块和激活块、LockProxy 方法在停用前后的注册、chain ID、金额门槛和额外签名人配置。Rust 复核暂停的主网账本时，自创世至 6,511 的 6,512 块、241 笔交易与 Go 逐块对应，委员会更新高度为 183 和 202。`node status` 的 `anchor_height`、`height` 表示本地原始区块覆盖区间，`executed_height: null` 表示 Rust 尚未提交任何执行状态。高位锚点缺少此前的 Merkle 子树，无法从创世独立重算整段 BlockRoot。恢复同步时会重新核对保存范围内的固定检查点区块头。两网均未完成 Rust 执行状态对照。[两网 Go/Rust 差分](../../cmd-tools/offline-verifier/reference/native_test.go) · [Rust 账本校验](../../cmd-tools/offline-verifier/src/node/store.rs)
+本机 ARM64 分别加载两网 Go 配置，检查 Prague 生效前一块和激活块、LockProxy 方法在停用前后的注册、chain ID、金额门槛和额外签名人配置。Rust 复核暂停的主网账本时，自创世至 6,511 的 6,512 块、241 笔交易与 Go 逐块对应，委员会更新高度为 183 和 202。`node status` 的 `anchor_height`、`height` 表示本地原始区块覆盖区间，`executed_height: null` 表示 Rust 尚未提交任何执行状态。高位锚点缺少此前的 Merkle 子树，无法从创世独立重算整段 BlockRoot。恢复同步时会重新核对保存范围内的固定检查点区块头。两网均未完成 Rust 执行状态对照。[两网 Go 回归](../../smartcontract/service/native/testsuite/network_forks_test.go) · [Rust 账本校验](../../cmd-tools/offline-verifier/src/node/store.rs)
 
 ## 本机测试记录
 
@@ -398,7 +437,7 @@ python3 -B compare.py "$REF_DIR/go-ref" ./target/release/ont-offline-verify
 
 ### 高位硬分叉与委员会窗口
 
-每处使用 H−2 的可信区块以及它引用的历史委员会作锚点，依次导入至 H+2。原始块取自 dappnode1，哈希、按序交易及配置从 dappnode2 核对；两端点同属一个服务域。本机 Go 另行验算区块哈希、交易根、交易签名及锚点后的委员会证书。首次测试的 19 个窗口中 **16 个完整匹配**（含锚点共 80 块、139 笔交易），**3 个窗口出现真实主网分歧**。窗口遇到首次拒绝后停止该窗口，继续检查其他窗口。[对照入口](../../cmd-tools/offline-verifier/audit_mainnet.py) · [Go 分叉常量](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/common/constants/constants.go)
+每处使用 H−2 的可信区块以及它引用的历史委员会作锚点，依次导入至 H+2。原始块取自 dappnode1，哈希、按序交易及配置从 dappnode2 核对；两端点同属一个服务域。本机 Go 另行验算区块哈希、交易根、交易签名及锚点后的委员会证书。首次测试的 19 个窗口中 **16 个完整匹配**（含锚点共 80 块、139 笔交易），**3 个窗口出现真实主网分歧**。窗口遇到首次拒绝后停止该窗口，继续检查其他窗口。[对照入口](../../cmd-tools/offline-verifier/audit_mainnet.py) · [Go 分叉常量](../../common/constants/constants.go)
 
 | 结果 | 高度或窗口中心 | 覆盖 |
 |---|---|---|
@@ -433,7 +472,7 @@ python3 -B audit_mainnet.py target/mainnet-verified/go-ref ledger target/mainnet
 
 | 优先级 | 证据与影响 | 处理方向 |
 |---|---|---|
-| 高，作为独立全节点时 | Rust 按父块、活动委员会、VRF 和交易根验证后即可提交。它尚未执行整块并核对执行状态根，委员会变更依赖旧委员会签署的块头。Go 账本在提交时检查检查点结果，VBFT 提案路径还可从治理状态导出新委员会。即使区块哈希一致，Rust 仍无法独立发现状态执行分歧。[Rust 提交](../../cmd-tools/offline-verifier/src/node/store.rs#L209) · [Go 检查点](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/core/store/ledgerstore/ledger_store.go#L929) · [Go 治理配置](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/consensus/vbft/service.go#L1287) | 将“证书已验证”和“状态已执行”作为不同状态；在成为共识权威前，以同一高度实现并核对执行根及治理配置。 |
+| 高，作为独立全节点时 | Rust 按父块、活动委员会、VRF 和交易根验证后即可提交。它尚未执行整块并核对执行状态根，委员会变更依赖旧委员会签署的块头。Go 账本在提交时检查检查点结果，VBFT 提案路径还可从治理状态导出新委员会。即使区块哈希一致，Rust 仍无法独立发现状态执行分歧。[Rust 提交](../../cmd-tools/offline-verifier/src/node/store.rs#L209) · [Go 检查点](../../core/store/ledgerstore/ledger_store.go#L929) · [Go 治理配置](../../consensus/vbft/service.go#L1287) | 将“证书已验证”和“状态已执行”作为不同状态；在成为共识权威前，以同一高度实现并核对执行根及治理配置。 |
 | 高，历史同步可用性 | 迁移前版本在三笔 Ed25519 交易处中断，本轮已修复并复测三个窗口。创世 183 的早期换届规则已修复；其他算法及主网全历史仍未验全。[见证公钥解析](../../cmd-tools/offline-verifier/src/witness.rs#L54) | 补齐使用 Go 对照的密钥解码、验签和见证地址派生，同时保留拒绝控制和已知分歧记录。 |
 | 中，资源预算 | 先并行验证候选块，再在有序提交阶段检查所属委员会。候选数有背压，未建立跨任务共享的字节及验签工作预算。REST 的十六进制响应、解析后的字符串、解码字节及交易元数据在处理过程中有重叠。当前服务及种子限于回环；小区块上的 RSS 不能作为大块时的上界。[抓取与解码](../../cmd-tools/offline-verifier/src/node/http.rs#L123) · [头验签](../../cmd-tools/offline-verifier/src/main.rs#L296) | 保留按高度提交，另以在途字节限额和廉价结构检查限定预验证成本。提前检查委员会时需以已确认的父配置为准，覆盖乱序到达的换届块与后继块。 |
 | 中，服务响应与锁竞争 | HTTP 分发循环内同步处理提交请求。交易池已有限额，但每次插入新交易会在写事务内统计全池条数和字节数；现场只读 `EXPLAIN QUERY PLAN` 为 `SCAN mempool`。会随池大小增加与区块写入竞争，实际 P99 尚未测量。[HTTP 分发](../../cmd-tools/offline-verifier/src/node/http.rs#L337) · [入池事务](../../cmd-tools/offline-verifier/src/node/store.rs#L324) | 若高负载复测确认争用，在同一事务维护池大小和总字节计数；将请求读取与验签移入有界工作队列，保留入池前的高度复核。 |
@@ -443,7 +482,7 @@ Rust release 单测 9 项通过；节点换届与回滚等集成测试通过；`
 
 ### SQLite、redb 和 RocksDB 的取舍
 
-本原型的数据形态已经接近 KV。最频繁的查询是按高度取原始区块、按交易哈希定位块内偏移，以及读取活动委员会。选择 SQLite 的价值是用一个本地文件、唯一约束和一个事务实现高度、原始块、交易索引、交易池移除及换届配置的一致提交。独立 CLI 进程也能通过数据库查询。Go 节点已有 goleveldb 封装；两种实现的协议兼容性取决于同一输入下的验证、执行及提交结果。[Rust 表结构](../../cmd-tools/offline-verifier/src/node/store.rs#L8) · [Go LevelDB 封装](https://github.com/ontio/ontology/blob/fd2b069fd855228711065604e7939096e3295eed/core/store/leveldbstore/leveldb_store.go#L43)
+本原型的数据形态已经接近 KV。最频繁的查询是按高度取原始区块、按交易哈希定位块内偏移，以及读取活动委员会。选择 SQLite 的价值是用一个本地文件、唯一约束和一个事务实现高度、原始块、交易索引、交易池移除及换届配置的一致提交。独立 CLI 进程也能通过数据库查询。Go 节点已有 goleveldb 封装；两种实现的协议兼容性取决于同一输入下的验证、执行及提交结果。[Rust 表结构](../../cmd-tools/offline-verifier/src/node/store.rs#L8) · [Go LevelDB 封装](../../core/store/leveldbstore/leveldb_store.go#L43)
 
 | 引擎 | 在本项目中的用途 | 需要实测的代价 |
 |---|---|---|

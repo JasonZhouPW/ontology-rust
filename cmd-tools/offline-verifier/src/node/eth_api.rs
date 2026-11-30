@@ -85,6 +85,30 @@ fn block_number(v: &Value, tip: u32) -> Option<u32> {
     }
 }
 
+fn valid_state_selector(v: &Value) -> bool {
+    let number = |n: &Value| {
+        block_number(n, 0).is_some() || matches!(n.as_str(), Some("safe" | "finalized"))
+    };
+    if let Some(obj) = v.as_object() {
+        if !obj
+            .get("requireCanonical")
+            .is_none_or(|c| c.is_null() || c.is_boolean())
+        {
+            return false;
+        }
+        return match (
+            obj.get("blockNumber").filter(|v| !v.is_null()),
+            obj.get("blockHash").filter(|v| !v.is_null()),
+        ) {
+            (Some(n), None) => number(n),
+            (None, Some(h)) => eth_id(h).is_some(),
+            (None, None) => true,
+            _ => false,
+        };
+    }
+    number(v) || eth_id(v).is_some()
+}
+
 fn block_info(raw: &[u8], full: bool) -> NodeResult<Option<Value>> {
     let h = crate::read_header(&mut Reader { rest: raw })?;
     let (mut r, n) = projection::block_transactions(raw)?;
@@ -155,8 +179,11 @@ fn single(store: &Store, req: &Value, peers: PeerStatus) -> NodeResult<Option<Va
         | "eth_getBlockByHash"
         | "eth_getUncleByBlockNumberAndIndex"
         | "eth_getUncleByBlockHashAndIndex"
+        | "eth_getBalance"
+        | "eth_getTransactionCount"
+        | "eth_getCode"
         | "eth_sign" => 2,
-        "eth_getProof" => 3,
+        "eth_getProof" | "eth_getStorageAt" => 3,
         "eth_sendTransaction" => 1,
         _ => {
             return reply(
@@ -175,6 +202,34 @@ fn single(store: &Store, req: &Value, peers: PeerStatus) -> NodeResult<Option<Va
     }
     let first = args.first().unwrap_or(&Value::Null);
     let result = match method {
+        "eth_getBalance" | "eth_getCode" | "eth_getTransactionCount" | "eth_getStorageAt" => {
+            let Some(owner) = first
+                .as_str()
+                .and_then(|s| s.strip_prefix("0x"))
+                .and_then(|s| super::native::parse_address(s).ok())
+            else {
+                return reply(-32602, "invalid address");
+            };
+            let selector = &args[n - 1];
+            let block_ref = if method == "eth_getBalance" {
+                valid_state_selector(selector)
+            } else {
+                block_number(selector, 0).is_some()
+            };
+            if !block_ref || (method == "eth_getStorageAt" && !args[1].is_string()) {
+                return reply(-32602, "invalid state query");
+            }
+            // Like Go, these methods read current state. Only the unchanged genesis prefix
+            // has a known complete token distribution and an empty Ethereum account trie.
+            let Some((_, _, ong)) = store.token_balances(owner, true)? else {
+                return reply(-32000, "execution state unavailable at ledger tip");
+            };
+            match method {
+                "eth_getBalance" => json!(format!("0x{ong:x}")),
+                "eth_getTransactionCount" => json!("0x0"),
+                _ => json!("0x"),
+            }
+        }
         "eth_getBlockByNumber" | "eth_getBlockByHash" => {
             let Some(full) = args[1].as_bool() else {
                 return reply(-32602, "expected full transaction flag");

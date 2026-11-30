@@ -3,6 +3,7 @@ mod eth_api;
 mod graphql;
 mod http;
 mod native;
+mod p2p;
 mod projection;
 mod store;
 pub(super) mod vbft;
@@ -33,7 +34,8 @@ const USAGE: &str = "Usage: ont-offline-verify [--network mainnet|polaris] node 
   pool DB
   preexec DB MODULE.wasm INPUT_HEX
   call DB DEPLOY_TX_HASH INPUT_HEX
-  serve DB LOOPBACK_BIND:PORT [--ws LOOPBACK_BIND:PORT] [--eth LOOPBACK_BIND:PORT] [LOOPBACK_PEER:PORT ...]";
+  p2p-key
+  serve DB LOOPBACK_BIND:PORT [--ws LOOPBACK_BIND:PORT] [--eth LOOPBACK_BIND:PORT] [--p2p BIND:PORT] [--p2p-seed IP:PORT] [--p2p-key PUBLIC_KEY_HEX] [LOOPBACK_PEER:PORT ...]";
 
 fn local(value: &str) -> NodeResult<SocketAddr> {
     let addr: SocketAddr = value.parse()?;
@@ -150,18 +152,43 @@ pub fn run(args: &[OsString]) -> NodeResult<()> {
                 )?
             );
         }
+        ["p2p-key"] => println!("{}", p2p::dht::generate_key()?),
         ["serve", db, bind, seeds @ ..] => {
             let mut args = seeds.iter().copied();
             let (mut ws, mut eth) = (None, None);
             let mut seeds = Vec::new();
+            let mut transport = None;
+            let mut wire_key = None;
+            let mut wire_seeds = Vec::new();
             while let Some(arg) = args.next() {
                 match arg {
                     "--ws" if ws.is_none() => ws = Some(local(args.next().ok_or(USAGE)?)?),
                     "--eth" if eth.is_none() => eth = Some(local(args.next().ok_or(USAGE)?)?),
+                    "--p2p" if transport.is_none() => {
+                        transport = Some(args.next().ok_or(USAGE)?.parse()?)
+                    }
+                    "--p2p-key" if wire_key.is_none() => {
+                        wire_key = Some(hex::decode(args.next().ok_or(USAGE)?)?)
+                    }
+                    "--p2p-seed" => wire_seeds.push(args.next().ok_or(USAGE)?.parse()?),
                     _ => seeds.push(local(arg)?),
                 }
             }
-            http::serve(Path::new(db), local(bind)?, seeds, ws, eth)?;
+            if (!wire_seeds.is_empty() || wire_key.is_some()) && transport.is_none() {
+                return Err("P2P options require --p2p".into());
+            }
+            http::serve(
+                Path::new(db),
+                local(bind)?,
+                seeds,
+                ws,
+                eth,
+                transport.map(|a| p2p::Config {
+                    bind: a,
+                    seeds: wire_seeds,
+                    key: wire_key,
+                }),
+            )?;
         }
         _ => return Err(USAGE.into()),
     }

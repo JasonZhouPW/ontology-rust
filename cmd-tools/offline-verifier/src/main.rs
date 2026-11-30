@@ -74,7 +74,7 @@ fn public_key(key: &[u8]) -> Result<VerifyingKey> {
     }
     VerifyingKey::from_sec1_bytes(key).map_err(|_| "invalid P-256 key")
 }
-fn signature(key: &VerifyingKey, message: &Hash, bytes: &[u8]) -> Result<()> {
+fn signature(key: &VerifyingKey, message: &[u8], bytes: &[u8]) -> Result<()> {
     let raw = match bytes {
         [1, rest @ ..] if rest.len() == 64 => rest,
         s if s.len() == 64 => s,
