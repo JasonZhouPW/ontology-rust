@@ -1,0 +1,174 @@
+mod api;
+mod eth_api;
+mod graphql;
+mod http;
+mod native;
+mod projection;
+mod store;
+pub(super) mod vbft;
+mod vm;
+mod vrf;
+mod websocket;
+
+use crate::{Hash, MAX_INPUT};
+use std::{error::Error, ffi::OsString, fs::File, io::Read, net::SocketAddr, path::Path};
+use store::Store;
+
+type NodeResult<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+const USAGE: &str = "Usage: ont-offline-verify [--network mainnet|polaris] node COMMAND
+  forks HEIGHT TIMESTAMP
+  native-methods HEIGHT [--preexec]
+  native-replay REQUEST.json
+  native-call DB WIRE_CONTRACT METHOD ARGS_HEX
+  init DB [HEIGHT BLOCK_HASH BLOCK.bin]
+  import DB BLOCK.bin ...
+  check DB
+  export DB
+  hash DB HEIGHT
+  tip DB
+  sync DB LOOPBACK_PEER:PORT
+  enable-vbft DB CONFIG_BLOCK.bin TRUSTED_CONFIG_HASH
+  status DB
+  submit DB SIGNED_TX.bin
+  pool DB
+  preexec DB MODULE.wasm INPUT_HEX
+  call DB DEPLOY_TX_HASH INPUT_HEX
+  serve DB LOOPBACK_BIND:PORT [--ws LOOPBACK_BIND:PORT] [--eth LOOPBACK_BIND:PORT] [LOOPBACK_PEER:PORT ...]";
+
+fn local(value: &str) -> NodeResult<SocketAddr> {
+    let addr: SocketAddr = value.parse()?;
+    if !addr.ip().is_loopback() {
+        return Err("expected a loopback IP address".into());
+    }
+    Ok(addr)
+}
+fn read_block(path: &Path) -> NodeResult<Vec<u8>> {
+    let mut raw = Vec::new();
+    File::open(path)?
+        .take(MAX_INPUT as u64 + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_INPUT {
+        return Err("oversize block".into());
+    }
+    Ok(raw)
+}
+pub fn run(args: &[OsString]) -> NodeResult<()> {
+    let args: Vec<&str> = args
+        .iter()
+        .map(|v| v.to_str().ok_or("expected UTF-8 arguments"))
+        .collect::<Result<_, _>>()?;
+    match args.as_slice() {
+        ["help" | "--help"] => println!("{USAGE}"),
+        ["forks", h, t] => println!("{}", crate::network().rules(h.parse()?, t.parse()?)),
+        ["native-methods", h] => println!("{}", native::methods(h.parse()?, false)),
+        ["native-methods", h, "--preexec"] => println!("{}", native::methods(h.parse()?, true)),
+        ["native-replay", path] => println!("{}", native::replay(&read_block(Path::new(path))?)?),
+        ["native-call", db, contract, method, args] => {
+            let (height, time) = Store::open(Path::new(db), false)?.context()?;
+            println!(
+                "{}",
+                hex::encode(native::query(
+                    native::parse_address(contract)?,
+                    method,
+                    &hex::decode(args)?,
+                    height,
+                    time
+                )?)
+            );
+        }
+        ["init", db] => {
+            let mut store = Store::open(Path::new(db), true)?;
+            store.init_genesis()?;
+            show_tip(&store)?;
+        }
+        ["init", db, height, hash, file] => {
+            let digest: Hash = hex::decode(hash)?
+                .try_into()
+                .map_err(|_| "expected 32-byte hash")?;
+            let height = height.parse()?;
+            let raw = read_block(Path::new(file))?;
+            Store::open(Path::new(db), true)?.init(&raw, height, &hex::encode(digest))?;
+            println!("anchor {height} {hash}");
+        }
+        ["import", db, files @ ..] if !files.is_empty() => {
+            let mut store = Store::open(Path::new(db), false)?;
+            for file in files {
+                store.append(read_block(Path::new(file))?)?;
+            }
+            show_tip(&store)?;
+        }
+        ["tip", db] => show_tip(&Store::open(Path::new(db), false)?)?,
+        ["sync", db, peer] => {
+            let peer = local(peer)?;
+            let mut store = Store::for_sync(Path::new(db))?;
+            http::sync(&mut store, &http::agent(), peer)?;
+            show_tip(&store)?;
+        }
+        ["enable-vbft", db, file, hash] => {
+            Store::open(Path::new(db), false)?.enable_vbft(&read_block(Path::new(file))?, hash)?;
+            println!("VBFT certificate checks enabled");
+        }
+        ["status", db] => println!("{}", Store::open(Path::new(db), false)?.status()?),
+        ["check", db] => println!("{}", Store::check(Path::new(db))?),
+        ["export", db] => {
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            Store::open(Path::new(db), false)?.inspect(Some(&mut out))?;
+            std::io::Write::flush(&mut out)?;
+        }
+        ["hash", db, h] => println!(
+            "{}",
+            Store::open(Path::new(db), false)?
+                .block_hash(h.parse()?)?
+                .ok_or("unknown height")?
+        ),
+        ["submit", db, file] => println!(
+            "{}",
+            Store::open(Path::new(db), false)?.submit(&read_block(Path::new(file))?, None)?
+        ),
+        ["pool", db] => println!(
+            "{}",
+            serde_json::to_string(&Store::open(Path::new(db), false)?.pool()?)?
+        ),
+        ["preexec", db, file, input] => {
+            let context = Store::open(Path::new(db), false)?.context()?;
+            println!(
+                "{}",
+                vm::execute(&read_block(Path::new(file))?, hex::decode(input)?, context)?
+            );
+        }
+        ["call", db, hash, input] => {
+            let store = Store::open(Path::new(db), false)?;
+            let tx = store
+                .transaction(hash)?
+                .ok_or("unknown deployment transaction")?;
+            println!(
+                "{}",
+                vm::execute(
+                    vm::deployed_code(&tx)?,
+                    hex::decode(input)?,
+                    store.context()?
+                )?
+            );
+        }
+        ["serve", db, bind, seeds @ ..] => {
+            let mut args = seeds.iter().copied();
+            let (mut ws, mut eth) = (None, None);
+            let mut seeds = Vec::new();
+            while let Some(arg) = args.next() {
+                match arg {
+                    "--ws" if ws.is_none() => ws = Some(local(args.next().ok_or(USAGE)?)?),
+                    "--eth" if eth.is_none() => eth = Some(local(args.next().ok_or(USAGE)?)?),
+                    _ => seeds.push(local(arg)?),
+                }
+            }
+            http::serve(Path::new(db), local(bind)?, seeds, ws, eth)?;
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+fn show_tip(store: &Store) -> NodeResult<()> {
+    let (h, hash) = store.tip()?;
+    println!("{h} {hash}");
+    Ok(())
+}

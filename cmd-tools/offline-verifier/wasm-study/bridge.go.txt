@@ -1,0 +1,30 @@
+package wasmvm
+
+/*
+#include <stddef.h>
+extern int ont_wagon_validate(const unsigned char *, size_t);
+*/
+import "C"
+import (
+	"errors"
+	"runtime"
+	"unsafe"
+
+	"github.com/ontio/ontology/smartcontract/states"
+)
+
+func nativeWagonValidate(code []byte) error {
+	if len(code) == 0 {
+		return errors.New("empty module")
+	}
+	status := C.ont_wagon_validate((*C.uchar)(unsafe.Pointer(&code[0])), C.size_t(len(code)))
+	runtime.KeepAlive(code)
+	switch status {
+	case 0:
+		return nil
+	case 1:
+		return errors.New("native WASM policy rejected module")
+	default:
+		panic("native validator internal error")
+	}
+}

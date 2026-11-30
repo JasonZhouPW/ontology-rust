@@ -1,0 +1,308 @@
+// Mainnet header certificate policy, selected by the height being verified.
+use super::NodeResult;
+use crate::{display, public_key, read_header, Header, Reader};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+#[cfg(test)]
+const QUORUM_ACTIVATION: u32 = crate::network::MAINNET.quorum;
+
+struct Committee {
+    keys: HashSet<Vec<u8>>,
+    by_index: HashMap<u32, Vec<u8>>,
+    interval: u32,
+    legacy_quorum: usize,
+}
+
+impl Committee {
+    fn parse(config: &Value) -> NodeResult<Self> {
+        let peers = config["peers"].as_array().ok_or("missing committee")?;
+        if peers.is_empty() || config["n"].as_u64() != Some(peers.len() as u64) {
+            return Err("invalid committee size".into());
+        }
+        let mut keys = HashSet::new();
+        let mut by_index = HashMap::new();
+        for peer in peers {
+            let key = hex::decode(peer["id"].as_str().ok_or("missing committee public key")?)?;
+            public_key(&key)?;
+            let index = u32::try_from(peer["index"].as_u64().ok_or("missing VBFT index")?)?;
+            if by_index.insert(index, key.clone()).is_some() {
+                return Err("duplicate VBFT peer index".into());
+            }
+            if !keys.insert(key) {
+                return Err("duplicate committee public key".into());
+            }
+        }
+        let interval = u32::try_from(
+            config["MaxBlockChangeView"]
+                .as_u64()
+                .ok_or("missing config interval")?,
+        )?;
+        if interval == 0 {
+            return Err("zero config interval".into());
+        }
+        let c = usize::try_from(
+            config["c"]
+                .as_u64()
+                .ok_or("missing committee fault bound")?,
+        )?;
+        if c >= keys.len() {
+            return Err("invalid committee fault bound".into());
+        }
+        Ok(Self {
+            legacy_quorum: c + 1,
+            keys,
+            by_index,
+            interval,
+        })
+    }
+    // Caller verifies every signature over this header via verify_block.
+    fn certificate(&self, reader: &mut Reader, height: u32) -> NodeResult<()> {
+        let n = self.keys.len();
+        let count = reader.length()?;
+        let legacy = height < crate::network().quorum;
+        let quorum = if legacy {
+            self.legacy_quorum
+        } else {
+            n - (n - 1) / 3
+        };
+        if count < quorum || (!legacy && count > n) {
+            return Err("VBFT certificate outside quorum bounds".into());
+        }
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        for _ in 0..count {
+            let key = reader.blob()?;
+            if !self.keys.contains(key) || (!legacy && !seen.insert(key)) {
+                return Err("VBFT signer unknown or repeated".into());
+            }
+            if legacy {
+                keys.push(key);
+            }
+        }
+        if legacy {
+            if reader.length()? != count {
+                return Err("header signature count mismatch".into());
+            }
+            // Go's historical rule tracks the serialized signature for each key.
+            let mut votes = HashSet::new();
+            for key in keys {
+                if !votes.insert((key, reader.blob()?)) {
+                    return Err("repeated VBFT vote".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn info(h: &Header) -> NodeResult<Value> {
+    Ok(serde_json::from_slice(h.payload)?)
+}
+fn config_height(info: &Value) -> NodeResult<u32> {
+    Ok(info["last_config_block_num"]
+        .as_u64()
+        .ok_or("missing last config height")?
+        .try_into()?)
+}
+// Bind the caller's trusted configuration to the single anchor before publication.
+pub(super) fn anchor_config(bytes: &[u8], raw: &[u8], expected: &str) -> NodeResult<(u32, String)> {
+    let cfg = read_header(&mut Reader { rest: raw })?;
+    if display(cfg.hash) != expected {
+        return Err("trusted config hash mismatch".into());
+    }
+    let anchor = read_header(&mut Reader { rest: bytes })?;
+    let tip = anchor.height;
+    let anchor_info = info(&anchor)?;
+    let matches = if anchor_info["new_chain_config"].is_null() {
+        cfg.height < tip && config_height(&anchor_info)? == cfg.height
+    } else {
+        anchor.hash == cfg.hash
+    };
+    if !matches {
+        return Err("configuration does not match trusted anchor".into());
+    }
+    let config = &info(&cfg)?["new_chain_config"];
+    Committee::parse(config)?;
+    Ok((cfg.height, config.to_string()))
+}
+
+// The Go proposal builder inserts precisely CreateGovernaceTransaction(height)
+// at MaxBlockChangeView. This path is confined to certified block import.
+pub(crate) fn governance_transaction(
+    r: &mut Reader,
+    height: u32,
+) -> crate::Result<crate::Transaction> {
+    let start = r.rest;
+    let mut code = b"\x00\x0acommitDpos\x14".to_vec();
+    code.extend_from_slice(&[0; 19]);
+    code.extend_from_slice(b"\x07\x00\x68\x16Ontology.Native.Invoke");
+    if r.take(2)? != [0, 0xd1]
+        || r.u32()? != height
+        || r.u64()? != 0
+        || r.u64()? != u64::MAX
+        || r.take(20)? != [0; 20]
+        || r.blob()? != code
+        || r.byte()? != 0
+    {
+        return Err("wrong scheduled governance transaction");
+    }
+    let hash = crate::hash(&start[..start.len() - r.rest.len()]);
+    if r.byte()? != 0 {
+        return Err("unexpected governance witness");
+    }
+    Ok(crate::Transaction {
+        category: "governance",
+        thresholds: Vec::new(),
+        hash,
+        witnesses: 0,
+        kind: 0xd1,
+        nonce: height,
+        gas_price: 0,
+        gas_limit: u64::MAX,
+        payer: [0; 20],
+    })
+}
+
+// Validate the certificate against an immutable parent snapshot. The caller
+// rechecks that snapshot before publishing a rotation with the block.
+pub(super) fn validate_next(
+    raw: &[u8],
+    previous: &[u8],
+    active_height: u32,
+    config: &str,
+    governance: bool,
+) -> NodeResult<Option<String>> {
+    let mut r = Reader { rest: raw };
+    let h = read_header(&mut r)?;
+    let previous = read_header(&mut Reader { rest: previous })?;
+    if h.timestamp <= previous.timestamp {
+        return Err("nonincreasing VBFT timestamp".into());
+    }
+    let committee = Committee::parse(&serde_json::from_str(config)?)?;
+    let scheduled = h
+        .height
+        .checked_sub(active_height)
+        .ok_or("invalid config height")?
+        >= committee.interval;
+    if scheduled != governance {
+        return Err("unexpected or missing scheduled governance transaction".into());
+    }
+    committee.certificate(&mut r, h.height)?;
+    let payload = info(&h)?;
+    let leader = u32::try_from(payload["leader"].as_u64().ok_or("missing VBFT leader")?)?;
+    super::vrf::verify(
+        committee.by_index.get(&leader).ok_or("unknown proposer")?,
+        h.height,
+        &info(&previous)?,
+        &payload,
+    )?;
+    // Early mainnet rotations (including 183) point at themselves. Go's
+    // LoadCfgFromBlock selects the inline configuration on such headers.
+    let last_config = config_height(&payload)?;
+    let self_reference = !payload["new_chain_config"].is_null() && last_config == h.height;
+    if last_config != active_height && !self_reference {
+        return Err("VBFT config history mismatch".into());
+    }
+    if scheduled && payload["new_chain_config"].is_null() {
+        return Err("missing scheduled committee change".into());
+    }
+    if !payload["new_chain_config"].is_null() {
+        Committee::parse(&payload["new_chain_config"])?;
+        return Ok(Some(payload["new_chain_config"].to_string()));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const CONFIG: &[u8] = include_bytes!("../../node-testdata/21045689.bin");
+    const PREV: &[u8] = include_bytes!("../../testdata/21097338.bin");
+    const NEXT: &[u8] = include_bytes!("../../testdata/21097339.bin");
+
+    #[test]
+    fn real_committee_enforces_quorum_membership_and_distinct_signers() {
+        let cfg = read_header(&mut Reader { rest: CONFIG }).unwrap();
+        let c = Committee::parse(&info(&cfg).unwrap()["new_chain_config"]).unwrap();
+        assert_eq!(c.keys.len(), 15);
+        let mut r = Reader { rest: NEXT };
+        read_header(&mut r).unwrap();
+        c.certificate(&mut Reader { rest: r.rest }, QUORUM_ACTIVATION)
+            .unwrap();
+        let n = r.length().unwrap();
+        let keys: Vec<_> = (0..n).map(|_| r.blob().unwrap().to_vec()).collect();
+        let accepts = |keys: &[Vec<u8>]| {
+            let mut bytes = vec![keys.len() as u8];
+            for key in keys {
+                bytes.push(key.len() as u8);
+                bytes.extend_from_slice(key);
+            }
+            c.certificate(&mut Reader { rest: &bytes }, QUORUM_ACTIVATION)
+                .is_ok()
+        };
+        assert!(accepts(&keys[..11]));
+        assert!(!accepts(&keys[..10]));
+        let mut duplicate = keys.clone();
+        duplicate[1] = duplicate[0].clone();
+        assert!(!accepts(&duplicate));
+        let mut other = keys;
+        other[0] = vec![0; 33];
+        assert!(!accepts(&other));
+    }
+
+    #[test]
+    fn historical_certificate_switches_at_activation() {
+        let genesis = read_header(&mut Reader {
+            rest: crate::MAINNET_GENESIS,
+        })
+        .unwrap();
+        let committee = Committee::parse(&info(&genesis).unwrap()["new_chain_config"]).unwrap();
+        assert_eq!(committee.legacy_quorum, 3);
+        // Membership-only fixture. verify_block_body separately authenticates signatures.
+        let keys: Vec<_> = committee.keys.iter().collect();
+        let accepts = |height, voters: &[(usize, u8)]| {
+            let mut bytes = vec![voters.len() as u8];
+            for (index, _) in voters {
+                bytes.push(33);
+                bytes.extend_from_slice(keys[*index]);
+            }
+            bytes.push(voters.len() as u8);
+            for (_, vote) in voters {
+                bytes.extend_from_slice(&[1, *vote]);
+            }
+            committee
+                .certificate(&mut Reader { rest: &bytes }, height)
+                .is_ok()
+        };
+        let before = QUORUM_ACTIVATION - 1;
+        assert!(accepts(before, &[(0, 1), (1, 1), (2, 1)]));
+        assert!(!accepts(before, &[(0, 1), (1, 1)]));
+        assert!(accepts(before, &[(0, 1), (0, 2), (1, 1)]));
+        assert!(!accepts(before, &[(0, 1), (0, 1), (1, 1)]));
+        assert!(!accepts(QUORUM_ACTIVATION, &[(0, 1), (1, 1), (2, 1)]));
+        assert!(!accepts(
+            QUORUM_ACTIVATION,
+            &[(0, 1), (0, 2), (1, 1), (2, 1), (3, 1)]
+        ));
+        assert!(accepts(
+            QUORUM_ACTIVATION,
+            &[(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]
+        ));
+    }
+
+    #[test]
+    fn vrf_binds_proposer_height_and_previous_value() {
+        let cfg = read_header(&mut Reader { rest: CONFIG }).unwrap();
+        let c = Committee::parse(&info(&cfg).unwrap()["new_chain_config"]).unwrap();
+        let current = read_header(&mut Reader { rest: NEXT }).unwrap();
+        let payload = info(&current).unwrap();
+        let previous = info(&read_header(&mut Reader { rest: PREV }).unwrap()).unwrap();
+        let leader = payload["leader"].as_u64().unwrap() as u32;
+        let key = &c.by_index[&leader];
+        super::super::vrf::verify(key, current.height, &previous, &payload).unwrap();
+        assert!(super::super::vrf::verify(key, current.height + 1, &previous, &payload).is_err());
+        assert!(super::super::vrf::verify(key, current.height, &payload, &payload).is_err());
+        let (_, other) = c.by_index.iter().find(|(i, _)| **i != leader).unwrap();
+        assert!(super::super::vrf::verify(other, current.height, &previous, &payload).is_err());
+    }
+}

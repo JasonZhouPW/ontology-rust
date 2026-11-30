@@ -1,0 +1,311 @@
+use super::{projection, store::Store, NodeResult};
+use serde_json::{json, Value};
+
+pub(super) const VERSION: &str = concat!("ontology-rust/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PeerStatus {
+    pub count: usize,
+    pub highest: u32,
+}
+
+pub(super) struct Reply(pub u32, pub Value);
+fn desc(code: u32) -> &'static str {
+    match code {
+        0 => "SUCCESS",
+        41003 => "ILLEGAL DATAFORMAT",
+        42001 => "INVALID METHOD",
+        42002 => "INVALID PARAMS",
+        43001 => "INVALID TRANSACTION",
+        44001 => "UNKNOWN TRANSACTION",
+        44003 => "UNKNOWN BLOCK",
+        47001 => "SMARTCODE EXEC ERROR",
+        _ => "INTERNAL ERROR",
+    }
+}
+impl Reply {
+    pub fn rest(self, action: &str) -> Value {
+        json!({"Action":action,"Result":self.1,"Error":self.0,"Desc":desc(self.0),"Version":"1.0.0"})
+    }
+}
+pub(super) fn valid_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|v| v.is_ascii_hexdigit())
+}
+pub(super) fn query(
+    store: &Store,
+    peers: PeerStatus,
+    method: &str,
+    args: &[Value],
+) -> NodeResult<Option<Reply>> {
+    let first = args.first().unwrap_or(&Value::Null);
+    let invalid = || {
+        Reply(
+            42002,
+            if args.is_empty() {
+                Value::Null
+            } else {
+                json!("")
+            },
+        )
+    };
+    let height = first.as_u64().and_then(|v| u32::try_from(v).ok());
+    let id = first.as_str().filter(|v| valid_id(v));
+    let verbose = args.get(1).map_or(Some(0), Value::as_u64);
+    let result = match method {
+        "getblockheight" => json!(store.tip()?.0),
+        "getblockcount" => json!(u64::from(store.tip()?.0) + 1),
+        "getbestblockhash" => json!(store.tip()?.1),
+        "getnetworkid" => json!(crate::network().id),
+        "getversion" => json!(VERSION),
+        "getconnectioncount" => json!(peers.count),
+        "getsyncstatus" => {
+            json!({"CurrentBlockHeight":store.tip()?.0,"ConnectCount":peers.count,"MaxPeerBlockHeight":peers.highest})
+        }
+        "getmempooltxcount" => json!([store.pool_count()?, 0]),
+        "getmempooltxhashlist" => {
+            let mut ids = Vec::new();
+            for id in store.pool()? {
+                let mut bytes = hex::decode(id)?;
+                bytes.reverse();
+                ids.push(bytes);
+            }
+            json!(ids)
+        }
+        "getblockhash" => {
+            let Some(h) = height else {
+                return Ok(Some(invalid()));
+            };
+            let Some(id) = store.block_hash(h)? else {
+                return Ok(Some(Reply(44003, json!(""))));
+            };
+            json!(id)
+        }
+        "getblock" | "getblocktxsbyheight" => {
+            let h = match (height, id) {
+                (Some(h), _) => h,
+                (_, Some(id)) if method == "getblock" => match store.block_height(id)? {
+                    Some(h) => h,
+                    None => return Ok(Some(Reply(44003, json!("unknown block")))),
+                },
+                _ => return Ok(Some(invalid())),
+            };
+            let Some(raw) = store.block(h)? else {
+                return Ok(Some(invalid()));
+            };
+            if method == "getblocktxsbyheight" {
+                projection::block(&raw, true)?
+            } else {
+                match verbose {
+                    Some(1) => projection::block(&raw, false)?,
+                    Some(_) => json!(hex::encode(raw)),
+                    None => return Ok(Some(invalid())),
+                }
+            }
+        }
+        "getblockheightbytxhash" => {
+            let Some(id) = id else {
+                return Ok(Some(invalid()));
+            };
+            let Some(h) = store.tx_height(id)? else {
+                return Ok(Some(invalid()));
+            };
+            json!(h)
+        }
+        "getgasprice" => match store.gas_price()? {
+            Some((price, h)) => json!({"gasprice":price,"height":h}),
+            None => {
+                return Ok(Some(Reply(
+                    45001,
+                    json!("global gas-price state unavailable"),
+                )))
+            }
+        },
+        "getmerkleproof" => {
+            let Some(id) = id else {
+                return Ok(Some(Reply(42002, json!(""))));
+            };
+            match store.proof(id) {
+                Ok(Some(proof)) => proof,
+                Ok(None) => return Ok(Some(Reply(42002, json!("")))),
+                Err(_) => return Ok(Some(Reply(45001, json!("")))),
+            }
+        }
+        "getmempooltxstate" => {
+            let Some(id) = id else {
+                return Ok(Some(invalid()));
+            };
+            let Some(raw) = store.pending(id)? else {
+                return Ok(Some(Reply(44001, json!("unknown transaction"))));
+            };
+            // Rust currently performs only stateless admission.
+            json!({"State":[{"Height":0,"Type":0,"ErrCode":0}],"Raw":hex::encode(raw)})
+        }
+        "getrawtransaction" => {
+            let Some(id) = id else {
+                return Ok(Some(invalid()));
+            };
+            let Some((h, raw)) = store.transaction_at(id)? else {
+                return Ok(Some(Reply(44001, json!("unknown transaction"))));
+            };
+            match verbose {
+                Some(1) => projection::transaction(&raw, h)?,
+                Some(_) => json!(hex::encode(raw)),
+                None => return Ok(Some(invalid())),
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Reply(0, result)))
+}
+
+pub(super) fn submit(store: &mut Store, data: &Value, preexec: bool) -> Reply {
+    let Some(raw) = data.as_str().and_then(|s| hex::decode(s).ok()) else {
+        return Reply(42002, json!(""));
+    };
+    if preexec {
+        return Reply(47001, json!("native contract pre-execution unavailable"));
+    }
+    match store.submit(&raw, None) {
+        Ok(id) => Reply(0, json!(id)),
+        Err(_) => Reply(43001, json!("")),
+    }
+}
+pub(super) fn rpc(store: &mut Store, peers: PeerStatus, body: &[u8]) -> NodeResult<(u16, Value)> {
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+    let req = parsed.as_ref().unwrap_or(&Value::Null);
+    let id = &req["id"];
+    let method = req["method"].as_str();
+    if parsed.is_none()
+        || !(req.is_object() || req.is_null())
+        || (!req["jsonrpc"].is_null() && !req["jsonrpc"].is_string())
+        || (!req["method"].is_null() && method.is_none())
+        || !(req["params"].is_null() || req["params"].is_array())
+    {
+        return Ok((
+            400,
+            json!({"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":id}),
+        ));
+    }
+    let method = method.unwrap_or_default();
+    if method.is_empty() {
+        return Ok((200, Value::Null));
+    }
+    let args = req["params"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let reply = match method {
+        "sendrawtransaction" if args.is_empty() => Some(Reply(42002, Value::Null)),
+        "sendrawtransaction" => Some(submit(store, &args[0], args.get(1).is_some_and(|v| v != 0))),
+        "getblockheight" => None, // REST-only name
+        _ => query(store, peers, method, args)?,
+    };
+    Ok((
+        200,
+        match reply {
+            Some(Reply(code, result)) => {
+                json!({"jsonrpc":"2.0","error":code,"desc":desc(code),"result":result,"id":id})
+            }
+            None => {
+                json!({"error":42001,"result":{"code":-32601,"message":"Method not found","data":"The called method was not found on the server"},"id":id})
+            }
+        },
+    ))
+}
+
+// Fields use the Go REST route parameter names. WS supplies the same fields in JSON.
+const ROUTES: &[(&str, &str)] = &[
+    ("block/height", "getblockheight"),
+    ("block/hash/:height", "getblockhash"),
+    ("block/details/height/:height", "getblockbyheight"),
+    ("block/details/hash/:hash", "getblockbyhash"),
+    ("block/transactions/height/:height", "getblocktxsbyheight"),
+    ("block/height/txhash/:hash", "getblockheightbytxhash"),
+    ("transaction/:hash", "gettransaction"),
+    ("node/connectioncount", "getconnectioncount"),
+    ("node/syncstatus", "getsyncstatus"),
+    ("gasprice", "getgasprice"),
+    ("merkleproof/:hash", "getmerkleproof"),
+    ("version", "getversion"),
+    ("networkid", "getnetworkid"),
+    ("mempool/txcount", "getmempooltxcount"),
+    ("mempool/txstate/:hash", "getmempooltxstate"),
+    ("mempool/txhashlist", "getmempooltxhashlist"),
+];
+pub(super) fn rest(store: &Store, peers: PeerStatus, url: &str) -> NodeResult<Option<Value>> {
+    let (path, querystr) = url.split_once('?').unwrap_or((url, ""));
+    if path == "/api/v1" {
+        let mut names = vec![String::from(path)];
+        names.extend(ROUTES.iter().map(|(s, _)| format!("/api/v1/{s}")));
+        return Ok(Some(Reply(0, json!(names)).rest("getallapi")));
+    }
+    let Some(path) = path.strip_prefix("/api/v1/") else {
+        return Ok(None);
+    };
+    for &(route, action) in ROUTES {
+        let mut parts = path.split('/');
+        let mut req = json!({});
+        let matches = route.split('/').all(|s| match (s, parts.next()) {
+            (":height", Some(h)) => {
+                req["Height"] = json!(h);
+                true
+            }
+            (":hash", Some(id)) => {
+                req["Hash"] = json!(id);
+                true
+            }
+            (_, part) => part == Some(s),
+        });
+        if matches && parts.next().is_none() {
+            if let Some((_, v)) =
+                url::form_urlencoded::parse(querystr.as_bytes()).find(|(k, _)| k == "raw")
+            {
+                req["Raw"] = json!(v);
+            }
+            return rest_action(store, peers, action, &req);
+        }
+    }
+    Ok(None)
+}
+pub(super) fn rest_action(
+    store: &Store,
+    peers: PeerStatus,
+    action: &str,
+    req: &Value,
+) -> NodeResult<Option<Value>> {
+    if !ROUTES.iter().any(|(_, a)| *a == action) {
+        return Ok(None);
+    }
+    let height = match &req["Height"] {
+        Value::String(s) => s.parse::<i64>().ok().map(|v| v as u32),
+        v => v.as_u64().and_then(|v| u32::try_from(v).ok()),
+    };
+    let verbose = json!(u8::from(req["Raw"] != "1" && req["Raw"] != 1));
+    let id = &req["Hash"];
+    let (method, args) = match action {
+        "getblockbyheight" => ("getblock", vec![json!(height), verbose]),
+        "getblockbyhash" if !id.is_string() => {
+            return Ok(Some(Reply(42002, json!("")).rest(action)))
+        }
+        "getblockbyhash" => ("getblock", vec![id.clone(), verbose]),
+        "getblockhash" | "getblocktxsbyheight" => (action, vec![json!(height)]),
+        "getblockheightbytxhash" | "getmempooltxstate" | "getmerkleproof" => {
+            (action, vec![id.clone()])
+        }
+        "gettransaction" => ("getrawtransaction", vec![id.clone(), verbose]),
+        _ => (action, vec![]),
+    };
+    let Some(mut reply) = query(store, peers, method, &args)? else {
+        return Ok(None);
+    };
+    if reply.0 != 0 {
+        reply.1 = json!("");
+        match action {
+            "getblockbyheight" if !args[0].is_null() => reply.0 = 44003,
+            "getblockbyhash" if reply.0 == 44003 => reply.1 = Value::Null,
+            "getblockheightbytxhash" if args[0].as_str().is_some_and(valid_id) => reply.0 = 45001,
+            _ => (),
+        }
+    }
+    Ok(Some(reply.rest(action)))
+}
