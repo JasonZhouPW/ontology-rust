@@ -15,6 +15,9 @@ const INDEX: TableDefinition<&[u8; 32], (u32, u32, u32)> = TableDefinition::new(
 // The sequence preserves admission order across restarts. It also detects submissions
 // racing the one height at which the pending set must be revalidated.
 const POOL: TableDefinition<&[u8; 32], (u64, &[u8])> = TableDefinition::new("pending");
+type SenderNonce = (&'static [u8; 20], u32);
+const NONCES: TableDefinition<SenderNonce, (&[u8; 32], u64)> =
+    TableDefinition::new("pending_eip_nonces");
 const CONFIG: TableDefinition<&str, (u32, &str)> = TableDefinition::new("vbft");
 
 #[derive(Clone)]
@@ -61,6 +64,18 @@ fn check_gas_budget(limit: u64, price: u64) -> NodeResult<()> {
     limit
         .checked_mul(price)
         .ok_or("transaction gas budget overflow")?;
+    Ok(())
+}
+
+fn replaces(old: u64, new: u64) -> bool {
+    u128::from(new) > u128::from(old) * 101 / 100
+}
+
+fn check_pool_gas(kind: u8, limit: u64, price: u64, min_price: u64) -> NodeResult<()> {
+    let minimum = if kind == 0xd0 { 20_000_000 } else { 20_000 };
+    if limit < minimum || price < min_price || (kind == 0xd3 && limit > 15_000_000) {
+        return Err("transaction outside pool gas limits".into());
+    }
     Ok(())
 }
 
@@ -120,7 +135,7 @@ impl Store {
             && r.list_multimap_tables()?.next().is_none())
         {
             let schema = meta(&r.open_table(META)?, "schema")?;
-            if !(1..=4).contains(&schema) {
+            if !(1..=5).contains(&schema) {
                 return Err("unsupported Ontology ledger schema".into());
             }
             let network_id = if schema < 4 {
@@ -138,7 +153,7 @@ impl Store {
             r.open_table(INDEX)?;
             r.open_table(POOL)?;
             r.open_table(CONFIG)?;
-            if schema < 3 {
+            if schema < 5 {
                 drop(r);
                 let w = store.write()?;
                 let mut m = w.open_table(META)?;
@@ -159,16 +174,67 @@ impl Store {
                         let header = crate::read_header(&mut crate::Reader { rest: raw.value() })?;
                         proofs::append(&w, h.value(), header.root)?;
                     }
-                    m.insert("schema", 3)?;
+                }
+                if previous < 5 {
+                    Self::index_existing_pool(&w, &mut m)?;
+                    m.insert("network", network_id)?;
+                    m.insert("schema", 5)?;
                 }
                 drop(m);
                 w.commit()?;
             } else {
+                r.open_table(NONCES)?;
                 r.open_table(HEIGHTS)?;
                 r.open_table(proofs::NODES)?;
             }
         }
         Ok(store)
+    }
+    // Older schemas allowed several pending hashes for a payer/nonce. Replay the bounded
+    // pending set in admission order; migrate the winner and byte count atomically.
+    fn index_existing_pool(
+        w: &WriteTransaction,
+        meta_table: &mut redb::Table<&str, u64>,
+    ) -> NodeResult<()> {
+        let mut pool = w.open_table(POOL)?;
+        let mut rows = Vec::new();
+        for row in pool.iter()? {
+            let (hash, entry) = row?;
+            let (seq, raw) = entry.value();
+            if raw.starts_with(&[0, 0xd3]) {
+                let tx = pending_transaction(raw, 0)?;
+                if tx.hash != *hash.value() {
+                    return Err("pending EIP155 hash mismatch".into());
+                }
+                rows.push((seq, tx));
+            }
+        }
+        rows.sort_by_key(|v| v.0);
+        let mut nonces = w.open_table(NONCES)?;
+        let mut size = meta(meta_table, "pool_bytes")?;
+        for (_, tx) in rows {
+            let k = (&tx.payer, tx.nonce);
+            let old = nonces.get(k)?.map(|v| {
+                let (h, p) = v.value();
+                (*h, p)
+            });
+            if let Some((hash, price)) = old {
+                let replaced = replaces(price, tx.gas_price);
+                let loser = if replaced { hash } else { tx.hash };
+                let raw = pool
+                    .remove(&loser)?
+                    .ok_or("missing pending EIP155 transaction")?;
+                size = size
+                    .checked_sub(raw.value().1.len() as u64)
+                    .ok_or("invalid pending bytes")?;
+                if !replaced {
+                    continue;
+                }
+            }
+            nonces.insert(k, (&tx.hash, tx.gas_price))?;
+        }
+        meta_table.insert("pool_bytes", size)?;
+        Ok(())
     }
     fn write(&self) -> NodeResult<WriteTransaction> {
         let mut w = self.0.begin_write()?;
@@ -223,7 +289,7 @@ impl Store {
         {
             let mut m = w.open_table(META)?;
             for (k, v) in [
-                ("schema", 4),
+                ("schema", 5),
                 ("network", crate::network().id),
                 ("revision", 0),
                 ("pool_seq", 0),
@@ -233,6 +299,7 @@ impl Store {
             }
         }
         w.open_table(POOL)?;
+        w.open_table(NONCES)?;
         let mut config = w.open_table(CONFIG)?;
         if height == 0 {
             let (h, s) = vbft::anchor_config(raw, raw, hash)?;
@@ -301,6 +368,24 @@ impl Store {
             .ok_or("revision overflow")?;
         m.insert("revision", next)?;
         Ok(())
+    }
+    pub(super) fn check_peer_header(&self, height: u32, raw: &[u8]) -> NodeResult<()> {
+        let r = self.0.begin_read()?;
+        let (tip, _) = head(&r)?;
+        if height <= tip {
+            return Ok(());
+        }
+        if tip.checked_add(1) != Some(height) {
+            return Err("peer sent unordered block".into());
+        }
+        let (_, cfg) = active(&r, "active")?.ok_or("missing VBFT committee")?;
+        vbft::check_peer_certificate(&cfg, raw)
+    }
+    pub(super) fn peer_commit_hint(&self, payload: &[u8]) -> NodeResult<Option<(u32, Hash)>> {
+        let read = self.0.begin_read()?;
+        let next = head(&read)?.0.checked_add(1).ok_or("height overflow")?;
+        let (_, cfg) = active(&read, "active")?.ok_or("missing committee")?;
+        Ok(vbft::commit_hint(payload, next, &cfg)?.map(|hash| (next, hash)))
     }
     pub fn committee_height(&self) -> NodeResult<Option<u32>> {
         Ok(active(&self.0.begin_read()?, "active")?.map(|v| v.0))
@@ -410,6 +495,25 @@ impl Store {
         }
         let mut pool = w.open_table(POOL)?;
         let mut removed = 0u64;
+        let mut nonces = w.open_table(NONCES)?;
+        for (tx, _) in &block.transactions {
+            if tx.kind != 0xd3 {
+                continue;
+            }
+            // Inclusion consumes every pending nonce up to this one, including competing hashes.
+            let mut consumed = Vec::new();
+            for entry in nonces.range((&tx.payer, 0)..=(&tx.payer, tx.nonce))? {
+                let (k, v) = entry?;
+                consumed.push((k.value().1, *v.value().0));
+            }
+            for (nonce, hash) in consumed {
+                nonces.remove((&tx.payer, nonce))?;
+                let row = pool
+                    .remove(&hash)?
+                    .ok_or("missing indexed pending transaction")?;
+                removed += row.value().1.len() as u64;
+            }
+        }
         for id in expired
             .iter()
             .chain(block.transactions.iter().map(|(tx, _)| &tx.hash))
@@ -428,6 +532,14 @@ impl Store {
         Ok(())
     }
     pub fn submit(&mut self, raw: &[u8], expected: Option<&str>) -> NodeResult<String> {
+        self.submit_with_min_price(raw, expected, 500)
+    }
+    fn submit_with_min_price(
+        &mut self,
+        raw: &[u8],
+        expected: Option<&str>,
+        min_price: u64,
+    ) -> NodeResult<String> {
         if raw.len() > 1 << 20 {
             return Err("oversize transaction".into());
         }
@@ -456,8 +568,25 @@ impl Store {
             return Ok(id);
         }
         check_pool_fork(tip, tx.kind, tx.witnesses)?;
+        check_pool_gas(tx.kind, tx.gas_limit, tx.gas_price, min_price)?;
         let mut m = w.open_table(META)?;
-        let size = meta(&m, "pool_bytes")?
+        let mut size = meta(&m, "pool_bytes")?;
+        if tx.kind == 0xd3 {
+            let mut nonces = w.open_table(NONCES)?;
+            if let Some(old) = nonces.insert((&tx.payer, tx.nonce), (&hash, tx.gas_price))? {
+                let (old_hash, price) = old.value();
+                if !replaces(price, tx.gas_price) {
+                    return Err("underpriced same-nonce EIP155 replacement".into());
+                }
+                let entry = pool
+                    .remove(old_hash)?
+                    .ok_or("missing indexed pending transaction")?;
+                size = size
+                    .checked_sub(entry.value().1.len() as u64)
+                    .ok_or("invalid pending bytes")?;
+            };
+        }
+        let size = size
             .checked_add(raw.len() as u64)
             .ok_or("pool size overflow")?;
         if pool.len()? >= 4096 || size > 32 << 20 {
@@ -532,6 +661,29 @@ impl Store {
             .get(&key(id)?)?
             .map(|v| v.value().0))
     }
+    // Empty successors have no token writes. Check both indexes in one snapshot.
+    pub(super) fn genesis_token_height(&self) -> NodeResult<Option<u32>> {
+        let read = self.0.begin_read()?;
+        let hashes = read.open_table(HASHES)?;
+        let genesis = key(crate::network().genesis_hash)?;
+        if hashes.get(0)?.is_none_or(|h| h.value() != &genesis)
+            || read.open_table(INDEX)?.len()? != 10
+        {
+            return Ok(None);
+        }
+        Ok(Some(head(&read)?.0))
+    }
+    pub fn token_balances(
+        &self,
+        owner: [u8; 20],
+        v2: bool,
+    ) -> NodeResult<Option<(u32, u128, u128)>> {
+        let Some(height) = self.genesis_token_height()? else {
+            return Ok(None);
+        };
+        let (ont, ong) = super::native::genesis_balances(owner, v2)?;
+        Ok(Some((height, ont, ong)))
+    }
     pub fn gas_price(&self) -> NodeResult<Option<(u64, u32)>> {
         let read = self.0.begin_read()?;
         let (tip, _) = head(&read)?;
@@ -546,6 +698,17 @@ impl Store {
     }
     pub fn pool_count(&self) -> NodeResult<u64> {
         Ok(self.0.begin_read()?.open_table(POOL)?.len()?)
+    }
+    pub(super) fn wire_header(&self, h: u32) -> NodeResult<Option<Vec<u8>>> {
+        let read = self.0.begin_read()?;
+        let table = read.open_table(BLOCKS)?;
+        let Some(raw) = table.get(h)? else {
+            return Ok(None);
+        };
+        let bytes = raw.value();
+        let mut r = crate::Reader { rest: bytes };
+        super::p2p::wire::header(&mut r)?;
+        Ok(Some(bytes[..bytes.len() - r.rest.len()].to_vec()))
     }
     pub fn block(&self, h: u32) -> NodeResult<Option<Vec<u8>>> {
         Ok(self
@@ -687,24 +850,39 @@ impl Store {
         }
         let pool = read.open_table(POOL)?;
         let m = read.open_table(META)?;
+        let nonces = read.open_table(NONCES)?;
+        let mut eips = 0;
         let last_seq = meta(&m, "pool_seq")?;
         let mut seqs = std::collections::HashSet::new();
         let mut size = 0u64;
         for entry in pool.iter()? {
             let (id, v) = entry?;
             let (seq, raw) = v.value();
+            let tx = pending_transaction(raw, tip.checked_add(1).ok_or("height overflow")?)?;
+            if tx.kind == 0xd3 {
+                if nonces
+                    .get((&tx.payer, tx.nonce))?
+                    .is_none_or(|v| v.value() != (&tx.hash, tx.gas_price))
+                {
+                    return Err("pending EIP155 index mismatch".into());
+                }
+                eips += 1;
+            }
             if seq == 0
                 || seq > last_seq
                 || !seqs.insert(seq)
                 || index.get(id.value())?.is_some()
-                || pending_transaction(raw, tip.checked_add(1).ok_or("height overflow")?)?.hash
-                    != *id.value()
+                || tx.hash != *id.value()
             {
                 return Err("invalid pending transaction".into());
             }
             size += raw.len() as u64;
         }
-        if size != meta(&m, "pool_bytes")? || size > 32 << 20 || pool.len()? > 4096 {
+        if eips != nonces.len()?
+            || size != meta(&m, "pool_bytes")?
+            || size > 32 << 20
+            || pool.len()? > 4096
+        {
             return Err("incorrect pool accounting".into());
         }
         Ok(

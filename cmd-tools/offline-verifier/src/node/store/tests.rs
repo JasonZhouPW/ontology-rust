@@ -57,7 +57,7 @@ fn killed_writer_recovers_complete_block_or_parent() {
             let txid = block.transactions.first().map(|(tx, _)| display(tx.hash));
             if !block.governance {
                 if let Some((_, r)) = block.transactions.first() {
-                    db.submit(&raw[r.clone()], None).unwrap();
+                    db.submit_with_min_price(&raw[r.clone()], None, 0).unwrap();
                 }
             }
             drop(db);
@@ -193,7 +193,7 @@ fn rejected_candidate_and_partial_index_failure_preserve_tip_and_pool() {
     let mut candidate = Candidate::from_peer(raw.clone(), 182).unwrap();
     let (tx, r) = &candidate.block.transactions[0];
     let txid = display(tx.hash);
-    db.submit(&raw[r.clone()], None).unwrap();
+    db.submit_with_min_price(&raw[r.clone()], None, 0).unwrap();
     // Exercise an actual duplicate-key error after the block and its first
     // index entry have been staged in the transaction.
     let extra = verify_block(&raw).unwrap().transactions.remove(0);
@@ -302,4 +302,91 @@ fn genesis_sync_checks_block_root_before_commit() {
         store.status().unwrap()["executed_height"],
         serde_json::Value::Null
     );
+}
+
+#[test]
+fn pool_gas_policy_matches_go_defaults() {
+    for (kind, limit, price, ok) in [
+        (0xd1, 19999, 500, false),
+        (0xd1, 20000, 499, false),
+        (0xd1, 20000, 500, true),
+        (0xd0, 19999999, 500, false),
+        (0xd0, 20000000, 500, true),
+        (0xd3, 15000000, 500, true),
+        (0xd3, 15000001, 500, false),
+    ] {
+        assert_eq!(check_pool_gas(kind, limit, price, 500).is_ok(), ok);
+    }
+}
+
+#[test]
+fn pending_nonce_replacement_survives_restart_and_schema_upgrade() {
+    use k256::ecdsa::SigningKey;
+    use sha3::{Digest, Keccak256};
+    let signer = SigningKey::from_bytes(&[4; 32].into()).unwrap();
+    let signed = |price: u64| {
+        let prefix = || {
+            let mut r = rlp::RlpStream::new_list(9);
+            r.append(&2u64)
+                .append(&(price * 1_000_000_000))
+                .append(&21_000u64)
+                .append(&[11u8; 20].as_slice())
+                .append_empty_data()
+                .append_empty_data();
+            r
+        };
+        let mut unsigned = prefix();
+        unsigned
+            .append(&58u64)
+            .append_empty_data()
+            .append_empty_data();
+        let (sig, v) = signer
+            .sign_digest_recoverable(Keccak256::new_with_prefix(unsigned.out()))
+            .unwrap();
+        let mut r = prefix();
+        r.append(&(151u64 + u64::from(v.to_byte())));
+        for scalar in sig.to_bytes().chunks_exact(32) {
+            r.append(&&scalar[scalar.iter().position(|b| *b != 0).unwrap()..]);
+        }
+        let raw = r.out();
+        let mut wire = vec![0, 0xd3, raw.len() as u8];
+        wire.extend(raw);
+        wire
+    };
+    let path = std::env::temp_dir().join(format!("ont-pending-nonce-{}", std::process::id()));
+    let mut db = Store::open(&path, true).unwrap();
+    let anchor = include_bytes!("../../../testdata/21097338.bin");
+    db.init(
+        anchor,
+        21097338,
+        "81cd31920a4f75c9efe66733cf57a97074d92af79d0b4bfea19992f87f1420fe",
+    )
+    .unwrap();
+    let low = signed(500);
+    let high = signed(506);
+    let first = db.submit(&low, None).unwrap();
+    assert!(db.submit(&signed(505), None).is_err());
+    let winner = db.submit(&high, None).unwrap();
+    assert_eq!(db.pool().unwrap().as_slice(), std::slice::from_ref(&winner));
+    assert!(db.pending(&first).unwrap().is_none());
+    assert_eq!(db.inspect(None).unwrap()["pending_bytes"], high.len());
+    // A v4 pool could contain both hashes. Rebuild the index from their original order.
+    let w = db.write().unwrap();
+    w.delete_table(NONCES).unwrap();
+    w.open_table(META).unwrap().insert("schema", 4).unwrap();
+    w.open_table(POOL)
+        .unwrap()
+        .insert(&key(&first).unwrap(), (1, low.as_slice()))
+        .unwrap();
+    w.open_table(META)
+        .unwrap()
+        .insert("pool_bytes", (low.len() + high.len()) as u64)
+        .unwrap();
+    w.commit().unwrap();
+    drop(db);
+    let db = Store::open(&path, false).unwrap();
+    assert_eq!(db.pool().unwrap(), [winner]);
+    assert_eq!(db.inspect(None).unwrap()["pending_bytes"], high.len());
+    drop(db);
+    std::fs::remove_file(path).unwrap();
 }

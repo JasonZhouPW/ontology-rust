@@ -95,6 +95,76 @@ impl Committee {
         Ok(())
     }
 }
+pub(super) fn check_peer_certificate(config: &str, raw: &[u8]) -> NodeResult<()> {
+    let mut r = Reader { rest: raw };
+    let h = read_header(&mut r)?;
+    if (Reader { rest: r.rest }).length()? > 128 {
+        return Err("peer header exceeds signer limit".into());
+    }
+    Committee::parse(&serde_json::from_str(config)?)?.certificate(&mut r, h.height)
+}
+
+// A signed commit is a download hint. Only validate_next can certify the fetched block.
+pub(super) fn commit_hint(
+    payload: &[u8],
+    next: u32,
+    config: &str,
+) -> NodeResult<Option<crate::Hash>> {
+    let mut outer = Reader { rest: payload };
+    outer.take(40)?;
+    let sender = u32::from(u16::from_le_bytes(outer.take(2)?.try_into()?));
+    outer.take(4)?;
+    let mut msg = Reader {
+        rest: outer.blob()?,
+    };
+    if msg.byte()? != 2 {
+        return Ok(None);
+    }
+    let committer = msg.u32()?;
+    let proposer = msg.u32()?;
+    if msg.u32()? != next {
+        return Ok(None);
+    }
+    let digest: crate::Hash = msg.take(32)?.try_into()?;
+    if msg.byte()? > 1 || sender != committer {
+        return Err("invalid VBFT commit identity".into());
+    }
+    let unsigned = &payload[..payload.len() - outer.rest.len()];
+    let owner = outer.blob()?;
+    let envelope_sig = outer.blob()?;
+    if !outer.rest.is_empty() {
+        return Err("trailing consensus envelope".into());
+    }
+    let committee = Committee::parse(&serde_json::from_str(config)?)?;
+    if committee
+        .by_index
+        .get(&sender)
+        .is_none_or(|key| key != owner)
+        || !committee.by_index.contains_key(&proposer)
+    {
+        return Err("commit outside active committee".into());
+    }
+    let signer = public_key(owner)?;
+    crate::signature(&signer, unsigned, envelope_sig)?;
+    let count = msg.length()?;
+    if count > committee.keys.len() {
+        return Err("too many endorsements".into());
+    }
+    let mut seen = HashSet::new();
+    for _ in 0..count {
+        let index = msg.u32()?;
+        if !seen.insert(index) {
+            return Err("duplicate endorsement".into());
+        }
+        let key = committee.by_index.get(&index).ok_or("unknown endorser")?;
+        crate::signature(&public_key(key)?, &digest, msg.blob()?)?;
+    }
+    crate::signature(&signer, &digest, msg.blob()?)?;
+    if !msg.rest.is_empty() {
+        return Err("trailing commit data".into());
+    }
+    Ok(Some(digest))
+}
 fn info(h: &Header) -> NodeResult<Value> {
     Ok(serde_json::from_slice(h.payload)?)
 }
@@ -219,6 +289,46 @@ mod tests {
     const CONFIG: &[u8] = include_bytes!("../../node-testdata/21045689.bin");
     const PREV: &[u8] = include_bytes!("../../testdata/21097338.bin");
     const NEXT: &[u8] = include_bytes!("../../testdata/21097339.bin");
+
+    #[test]
+    fn signed_commit_hint_binds_committee_sender_height_and_endorsements() {
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        let signer = SigningKey::from_bytes(&[3; 32].into()).unwrap();
+        let key = signer.verifying_key().to_encoded_point(true);
+        let cfg=serde_json::json!({"n":1,"c":0,"MaxBlockChangeView":60,"peers":[{"id":hex::encode(key.as_bytes()),"index":0}]}).to_string();
+        let sign = |b: &[u8]| -> [u8; 64] {
+            let sig: Signature = signer.sign(b);
+            sig.to_bytes().into()
+        };
+        let hash = [4; 32];
+        let mut msg = vec![2];
+        msg.extend([0; 8]);
+        msg.extend(11u32.to_le_bytes());
+        msg.extend(hash);
+        msg.extend([0, 1, 0, 0, 0, 0, 64]);
+        msg.extend(sign(&hash));
+        msg.push(64);
+        msg.extend(sign(&hash));
+        let envelope = |m: &[u8]| {
+            let mut raw = vec![0; 46];
+            raw.push(m.len() as u8);
+            raw.extend(m);
+            let proof = sign(&raw);
+            raw.push(33);
+            raw.extend(key.as_bytes());
+            raw.push(64);
+            raw.extend(proof);
+            raw
+        };
+        let mut raw = envelope(&msg);
+        assert_eq!(commit_hint(&raw, 11, &cfg).unwrap(), Some(hash));
+        assert_eq!(commit_hint(&raw, 12, &cfg).unwrap(), None);
+        raw[42] ^= 1;
+        assert!(commit_hint(&raw, 11, &cfg).is_err());
+        let last = msg.len() - 1;
+        msg[last] ^= 1;
+        assert!(commit_hint(&envelope(&msg), 11, &cfg).is_err());
+    }
 
     #[test]
     fn real_committee_enforces_quorum_membership_and_distinct_signers() {

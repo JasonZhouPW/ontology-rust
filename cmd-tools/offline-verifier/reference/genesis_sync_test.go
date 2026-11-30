@@ -47,6 +47,13 @@ func TestRustSyncFromGoGenesis(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer archive.Close()
+	rust := filepath.Join(root, "target", "release", "ont-offline-verify")
+	tokenDB := filepath.Join(t.TempDir(), "tokens.redb")
+	owner, err := types.AddressFromMultiPubKeys(keys, (5*len(keys)+6)/7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compareTokenAPIs(t, rust, tokenDB, owner)
 	const last = 96
 	for h := 1; h <= last; h++ {
 		dir := "node-testdata"
@@ -72,6 +79,22 @@ func TestRustSyncFromGoGenesis(t *testing.T) {
 		if err = ledger.DefLedger.SubmitBlock(block, nil, result); err != nil {
 			t.Fatalf("height %d: %v", h, err)
 		}
+		if h <= 7 {
+			path := filepath.Join(t.TempDir(), "block.bin")
+			if e := os.WriteFile(path, raw, 0600); e != nil {
+				t.Fatal(e)
+			}
+			if b, e := exec.Command(rust, "node", "import", tokenDB, path).CombinedOutput(); e != nil {
+				t.Fatalf("import %s %v", b, e)
+			}
+			if h == 6 {
+				compareTokenAPIs(t, rust, tokenDB, owner)
+			}
+			if h == 7 {
+				checkUnknownTokenState(t, rust, tokenDB, owner)
+			}
+		}
+
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/block/height", func(w http.ResponseWriter, r *http.Request) {
@@ -85,7 +108,6 @@ func TestRustSyncFromGoGenesis(t *testing.T) {
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
-	rust := filepath.Join(root, "target", "release", "ont-offline-verify")
 	rustDB := filepath.Join(t.TempDir(), "rust.db")
 	output, err := exec.Command(rust, "node", "sync", rustDB, strings.TrimPrefix(server.URL, "http://")).CombinedOutput()
 	want := fmt.Sprintf("%d %s", last, ledger.DefLedger.GetCurrentBlockHash().ToHexString())
@@ -93,4 +115,8 @@ func TestRustSyncFromGoGenesis(t *testing.T) {
 		t.Fatalf("sync: %s, %v; expected %s", output, err, want)
 	}
 	compareLocalAPIs(t, rust, rustDB, root)
+	t.Run("GoRustTCP", func(t *testing.T) {
+		t.Run("legacy", func(t *testing.T) { compareP2P(t, rust, false) })
+		t.Run("dht", func(t *testing.T) { compareP2P(t, rust, true) })
+	})
 }

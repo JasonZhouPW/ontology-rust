@@ -111,6 +111,46 @@ pub(super) fn query(
             };
             json!(h)
         }
+        "getbalancesv2" => {
+            if args.is_empty() || args.len() > 1024 {
+                return Ok(Some(Reply(42002, json!(""))));
+            }
+            let mut owners = Vec::with_capacity(args.len());
+            for arg in args {
+                let Some(addr) = arg.as_str() else {
+                    return Ok(Some(Reply(42002, json!("invalid address type"))));
+                };
+                let Some(owner) = projection::base58_address(addr) else {
+                    return Ok(Some(Reply(42002, json!(""))));
+                };
+                owners.push((addr, owner));
+            }
+            let Some(height) = store.genesis_token_height()? else {
+                return Ok(Some(Reply(
+                    45001,
+                    json!("token execution state unavailable"),
+                )));
+            };
+            let mut rows = Vec::with_capacity(owners.len());
+            for (addr, owner) in owners {
+                let (ont, ong) = super::native::genesis_balances(owner, true)?;
+                rows.push(json!({"addr":addr,"ont":ont.to_string(),"ong":ong.to_string()}));
+            }
+            json!({"height":height.to_string(),"native_tokens":rows})
+        }
+        "getbalance" | "getbalancev2" => {
+            let Some(addr) = first.as_str().and_then(projection::base58_address) else {
+                return Ok(Some(Reply(42002, json!(""))));
+            };
+            let Some((height, ont, ong)) = store.token_balances(addr, method == "getbalancev2")?
+            else {
+                return Ok(Some(Reply(
+                    45001,
+                    json!("token execution state unavailable"),
+                )));
+            };
+            json!({"height":height.to_string(),"ont":ont.to_string(),"ong":ong.to_string()})
+        }
         "getgasprice" => match store.gas_price()? {
             Some((price, h)) => json!({"gasprice":price,"height":h}),
             None => {
@@ -224,6 +264,8 @@ const ROUTES: &[(&str, &str)] = &[
     ("transaction/:hash", "gettransaction"),
     ("node/connectioncount", "getconnectioncount"),
     ("node/syncstatus", "getsyncstatus"),
+    ("balance/:addr", "getbalance"),
+    ("balancev2/:addr", "getbalancev2"),
     ("gasprice", "getgasprice"),
     ("merkleproof/:hash", "getmerkleproof"),
     ("version", "getversion"),
@@ -248,6 +290,10 @@ pub(super) fn rest(store: &Store, peers: PeerStatus, url: &str) -> NodeResult<Op
         let matches = route.split('/').all(|s| match (s, parts.next()) {
             (":height", Some(h)) => {
                 req["Height"] = json!(h);
+                true
+            }
+            (":addr", Some(a)) => {
+                req["Addr"] = json!(a);
                 true
             }
             (":hash", Some(id)) => {
@@ -292,6 +338,7 @@ pub(super) fn rest_action(
         "getblockheightbytxhash" | "getmempooltxstate" | "getmerkleproof" => {
             (action, vec![id.clone()])
         }
+        "getbalance" | "getbalancev2" => (action, vec![req["Addr"].clone()]),
         "gettransaction" => ("getrawtransaction", vec![id.clone(), verbose]),
         _ => (action, vec![]),
     };

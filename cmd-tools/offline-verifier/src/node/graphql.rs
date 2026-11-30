@@ -75,7 +75,14 @@ fn root_field(ctx: &ResolverContext<'_>, name: &str) -> async_graphql::Result<Fi
             charge(budget, raw.len())?;
             projection::transaction(&raw, h)?
         }
-        "getBalance" => return Err("native token execution state unavailable".into()),
+        "getBalance" => {
+            let owner = projection::base58_address(ctx.args.try_get("addr")?.string()?)
+                .ok_or("invalid Address")?;
+            let (height, ont, ong) = store
+                .token_balances(owner, false)?
+                .ok_or("native token execution state unavailable")?;
+            json!({"Ont":ont.to_string(),"Ong":ong.to_string(),"Height":height})
+        }
         _ => return Err("unimplemented query field".into()),
     };
     Ok(FieldValue::owned_any(data))
@@ -141,9 +148,7 @@ fn field<'a>(
 }
 impl Api {
     pub fn new(store: Store) -> NodeResult<Self> {
-        let doc = parse_schema(include_str!(
-            "../../../../http/graphql/schema/schema.graphql"
-        ))?;
+        let doc = parse_schema(include_str!("schema.graphql"))?;
         let mut builder = Schema::build("Query", None, None)
             .limit_depth(16)
             .limit_complexity(128)

@@ -227,6 +227,7 @@ pub fn serve(
     mut seeds: Vec<SocketAddr>,
     ws: Option<SocketAddr>,
     eth: Option<SocketAddr>,
+    transport: Option<super::p2p::Config>,
 ) -> NodeResult<()> {
     let reader = Store::for_sync(db)?;
     let anchor = reader.anchor()?;
@@ -241,7 +242,10 @@ pub fn serve(
         return Err("invalid seed list".into());
     }
     let peers = Arc::new(Mutex::new(seeds.clone()));
-    let status = Arc::new(Mutex::new(PeerStatus::default()));
+    let status = Arc::new(Mutex::new(super::p2p::Directory::default()));
+    let wire_addr = transport
+        .map(|cfg| super::p2p::start(reader.clone(), cfg.bind, cfg.seeds, cfg.key, status.clone()))
+        .transpose()?;
     let ws_addr = ws
         .map(|a| super::websocket::listen(reader.clone(), a, status.clone()))
         .transpose()?;
@@ -258,7 +262,7 @@ pub fn serve(
                         let _ = req.respond(Response::empty(403));
                         continue;
                     }
-                    let online = *status.lock().unwrap();
+                    let online = status.lock().unwrap().status();
                     let result = if req.method() == &Method::Post {
                         read_body(&mut req)
                             .and_then(|b| super::eth_api::dispatch(&eth_store, &b, online))
@@ -323,7 +327,7 @@ pub fn serve(
                         }
                         last_error = error;
                     }
-                    *status.lock().unwrap() = online;
+                    status.lock().unwrap().http = online;
                     *shared.lock().unwrap() = known.clone();
                     if !catching_up {
                         thread::sleep(Duration::from_secs(1));
@@ -333,6 +337,9 @@ pub fn serve(
     }
     let graphql = super::graphql::Api::new(reader.clone())?;
     println!("listening http://{}", server.server_addr());
+    if let Some(a) = wire_addr {
+        println!("p2p tcp://{a}")
+    }
     if let Some(a) = ws_addr {
         println!("websocket ws://{a}")
     }
@@ -361,7 +368,7 @@ pub fn serve(
 struct Service {
     store: Store,
     peers: Arc<Mutex<Vec<SocketAddr>>>,
-    status: Arc<Mutex<PeerStatus>>,
+    status: Arc<Mutex<super::p2p::Directory>>,
     own: SocketAddr,
     anchor: String,
     graphql: super::graphql::Api,
@@ -429,7 +436,7 @@ impl Service {
             return;
         }
         let mut reader = self.store.clone();
-        let online = *self.status.lock().unwrap();
+        let online = self.status.lock().unwrap().status();
         let path = request.url().split('?').next().unwrap_or("").to_owned();
         let (status, body) = if request.method() == &Method::Post
             && matches!(

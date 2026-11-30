@@ -18,6 +18,7 @@ import (
 
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/gorilla/websocket"
+	"github.com/ontio/ontology/common"
 	"github.com/ontio/ontology/core/ledger"
 	"github.com/ontio/ontology/http/base/actor"
 	"github.com/ontio/ontology/http/ethrpc/eth"
@@ -28,6 +29,8 @@ import (
 	_ "github.com/ontio/ontology/http/restful/restful"
 	_ "github.com/ontio/ontology/http/websocket/websocket"
 	p2p "github.com/ontio/ontology/p2pserver/net/protocol"
+	"github.com/ontio/ontology/smartcontract/service/native/utils"
+	"github.com/stretchr/testify/require"
 )
 
 // Supply the same isolated peer topology as the Rust process. The Go
@@ -227,4 +230,104 @@ func compareLocalAPIs(t *testing.T, binary, db, root string) {
 		t.Fatalf("WS push: %v %v", push, err)
 	}
 	fmt.Printf("PASS local handlers: %d Ontology RPC, %d Ethereum RPC, %d REST, %d GraphQL, WebSocket query and committed block notification\n", len(cases), len(ethCases), len(paths), len(qs))
+}
+
+type emptyAccountPool struct{ eth.TxPoolService }
+
+func (emptyAccountPool) Nonce(common.Address) uint64 { return 0 }
+
+func compareTokenAPIs(t *testing.T, binary, db string, owner common.Address) {
+	t.Helper()
+	cmd := exec.Command(binary, "node", "serve", db, "127.0.0.1:0", "--ws", "127.0.0.1:0")
+	out, e := cmd.StdoutPipe()
+	require.NoError(t, e)
+	cmd.Stderr = os.Stderr
+	require.NoError(t, cmd.Start())
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	sc := bufio.NewScanner(out)
+	require.True(t, sc.Scan())
+	base := strings.TrimPrefix(sc.Text(), "listening ")
+	require.True(t, sc.Scan())
+	ws, _, e := websocket.DefaultDialer.Dial(strings.TrimPrefix(sc.Text(), "websocket "), nil)
+	require.NoError(t, e)
+	defer ws.Close()
+	handlers := httptest.NewServer(nil)
+	defer handlers.Close()
+	goWS, _, e := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(handlers.URL, "http")+"/ws", nil)
+	require.NoError(t, e)
+	defer goWS.Close()
+	ont := httptest.NewServer(jsonrpc.NewRPCHandler())
+	defer ont.Close()
+	erpc := gethrpc.NewServer()
+	require.NoError(t, erpc.RegisterName("eth", eth.NewEthereumAPI(emptyAccountPool{})))
+	ethServer := httptest.NewServer(erpc)
+	defer ethServer.Close()
+	client := http.Client{Timeout: 4 * time.Second}
+	read := func(resp *http.Response, e error) interface{} {
+		t.Helper()
+		require.NoError(t, e)
+		defer resp.Body.Close()
+		var v interface{}
+		d := json.NewDecoder(resp.Body)
+		d.UseNumber()
+		require.NoError(t, d.Decode(&v))
+		return v
+	}
+	post := func(url string, arg interface{}) interface{} {
+		t.Helper()
+		data, e := json.Marshal(arg)
+		require.NoError(t, e)
+		return read(client.Post(url, "application/json", bytes.NewReader(data)))
+	}
+	batch := map[string]interface{}{"id": 1, "jsonrpc": "2.0", "method": "getbalancesv2", "params": []string{owner.ToBase58(), utils.OntContractAddress.ToBase58(), owner.ToBase58()}}
+	require.Equal(t, post(ont.URL, batch), post(base, batch))
+	for _, a := range []common.Address{owner, utils.OntContractAddress, {}} {
+		addr := a.ToBase58()
+		for _, method := range []string{"getbalance", "getbalancev2"} {
+			req := map[string]interface{}{"id": 1, "jsonrpc": "2.0", "method": method, "params": []interface{}{addr}}
+			require.Equal(t, post(ont.URL, req), post(base, req))
+			path := "/api/v1/" + strings.TrimPrefix(method, "get") + "/" + addr
+			require.Equal(t, read(client.Get(handlers.URL+path)), read(client.Get(base+path)))
+			wreq := map[string]interface{}{"Action": method, "Addr": addr, "Id": "balance"}
+			wres := func(c *websocket.Conn) interface{} {
+				require.NoError(t, c.SetReadDeadline(time.Now().Add(3*time.Second)))
+				require.NoError(t, c.WriteJSON(wreq))
+				var v interface{}
+				require.NoError(t, c.ReadJSON(&v))
+				return v
+			}
+			require.Equal(t, wres(goWS), wres(ws))
+		}
+		q := map[string]string{"query": fmt.Sprintf(`{getBalance(addr:"%s"){ont ong height}}`, addr)}
+		require.Equal(t, post(handlers.URL+"/query", q), post(base+"/query", q))
+		for _, m := range []string{"eth_getBalance", "eth_getCode", "eth_getTransactionCount", "eth_getStorageAt"} {
+			params := []interface{}{fmt.Sprintf("0x%x", a[:])}
+			if m == "eth_getStorageAt" {
+				params = append(params, "0x00")
+			}
+			params = append(params, "latest")
+			req := map[string]interface{}{"id": 1, "jsonrpc": "2.0", "method": m, "params": params}
+			require.Equal(t, post(ethServer.URL, req), post(base+"/eth", req), m)
+		}
+	}
+	fmt.Printf("PASS Go/Rust token & account APIs at height %d: three addresses, RPC, REST, WS, GraphQL and Ethereum RPC\n", ledger.DefLedger.GetCurrentBlockHeight())
+}
+
+func checkUnknownTokenState(t *testing.T, binary, db string, owner common.Address) {
+	t.Helper()
+	cmd := exec.Command(binary, "node", "serve", db, "127.0.0.1:0")
+	out, e := cmd.StdoutPipe()
+	require.NoError(t, e)
+	require.NoError(t, cmd.Start())
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	sc := bufio.NewScanner(out)
+	require.True(t, sc.Scan())
+	url := strings.TrimPrefix(sc.Text(), "listening ") + "/api/v1/balance/" + owner.ToBase58()
+	client := http.Client{Timeout: 3 * time.Second}
+	resp, e := client.Get(url)
+	require.NoError(t, e)
+	defer resp.Body.Close()
+	var value struct{ Error uint32 }
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&value))
+	require.Equal(t, uint32(45001), value.Error)
 }

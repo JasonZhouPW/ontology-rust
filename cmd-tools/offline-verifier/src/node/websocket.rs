@@ -1,5 +1,5 @@
 use super::{
-    api::{self, PeerStatus, Reply},
+    api::{self, Reply},
     projection,
     store::Store,
     NodeResult,
@@ -20,7 +20,7 @@ use tungstenite::{accept_hdr_with_config, protocol::WebSocketConfig, Message, We
 pub(super) fn listen(
     store: Store,
     addr: SocketAddr,
-    peers: Arc<Mutex<PeerStatus>>,
+    peers: Arc<Mutex<super::p2p::Directory>>,
 ) -> NodeResult<SocketAddr> {
     let listener = TcpListener::bind(addr)?;
     let address = listener.local_addr()?;
@@ -58,7 +58,7 @@ fn send(ws: &mut WebSocket<TcpStream>, value: Value) -> NodeResult<()> {
 fn session(
     client: TcpStream,
     mut store: Store,
-    peers: &Mutex<PeerStatus>,
+    peers: &Mutex<super::p2p::Directory>,
     count: &AtomicUsize,
 ) -> NodeResult<()> {
     client.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -185,7 +185,7 @@ fn session(
             )
             .rest(action),
             _ => {
-                let online = *peers.lock().unwrap();
+                let online = peers.lock().unwrap().status();
                 let Some(v) = api::rest_action(&store, online, action, &req)? else {
                     send(&mut ws, Reply(42001, json!("")).rest(""))?;
                     continue;

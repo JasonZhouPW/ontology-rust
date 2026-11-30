@@ -5,8 +5,9 @@ use crate::{
 use serde_json::{json, Value};
 use sha3::{Digest, Keccak256};
 
+const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
 pub(super) fn address(raw: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let mut bytes = [0u8; 25];
     bytes[0] = 23;
     bytes[1..21].copy_from_slice(raw);
@@ -30,6 +31,31 @@ pub(super) fn address(raw: &[u8]) -> String {
         .rev()
         .map(|d| ALPHABET[*d as usize] as char)
         .collect()
+}
+
+pub(super) fn decode_checked(digits: &[u8]) -> Option<[u8; 25]> {
+    let mut bytes = [0u8; 25];
+    for d in digits {
+        let index = ALPHABET.iter().position(|v| v == d)?;
+        let mut carry = index as u16;
+        for byte in bytes.iter_mut().rev() {
+            carry += u16::from(*byte) * 58;
+            *byte = carry as u8;
+            carry >>= 8;
+        }
+        if carry != 0 {
+            return None;
+        }
+    }
+    (bytes[0] != 0 && hash(&bytes[..21])[..4] == bytes[21..]).then_some(bytes)
+}
+
+pub(super) fn base58_address(text: &str) -> Option<[u8; 20]> {
+    if text.len() != 34 {
+        return None;
+    }
+    let bytes = decode_checked(text.as_bytes())?;
+    (bytes[0] == 23).then(|| bytes[1..21].try_into().unwrap())
 }
 
 fn payload(kind: u8, data: &[u8]) -> Result<Value> {
