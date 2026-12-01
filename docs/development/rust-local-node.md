@@ -2,6 +2,36 @@
 
 Rust 节点默认使用 Ontology 主网，启动时可用 `--network polaris` 选择测试网。两网均内置创世块，也支持指定可信锚点，支持 Ontology TCP 节点发现、回环 HTTP 同步、VBFT 跟随验证、持久化交易池和 WASM 合约预执行。区块导入、网络同步和交易入池复用 Rust 解码及验签代码，运行时无需 Go 进程。通过 `node` 子命令操作。[命令入口](../../cmd-tools/offline-verifier/src/node/mod.rs)
 
+## 从创世提交原生状态（2026-12-01）
+
+本机 ARM64 用暂停同步时保存的 redb **副本**做了两层核对。Go 独立执行 6,512 个主网区块（高度 0–6,511），双方区块哈希、交易顺序和最终委员会配置一致。创世之后，Rust 还对高度 **1–131** 的每个区块算出与 Go 完全相同的写集哈希，并对齐了其中全部 **32 笔交易的完整回执**。高度 **132** 的首笔公网治理 `registerCandidate` 超出当前执行范围。此后区块仍可跟随。链尖余额查询返回状态不可用，已提交的历史回执仍可按高度或交易哈希读取。[Go 独立回放](../../cmd-tools/offline-verifier/reference/replay.go) · [Rust 原生执行](../../cmd-tools/offline-verifier/src/node/native/block.rs)
+
+| 主网高度 | 已验证的行为 |
+|---|---|
+| 0 | 读取固定创世交易，建立代币初始状态，从治理初始化参数提取 Auth 管理员。创世部署的六份合约元数据支持按原生别名和部署地址查询。完整创世执行根待验证。 |
+| 7–16 | 8 笔 OntID 注册。核对身份和公钥存储、逐笔回执，并在高度 7 用两条 WS 连接验证匹配与不匹配的合约订阅。 |
+| 19–34 | 管理员以已登记的 OntID 公钥授权。核对角色允许的方法、成员的角色凭证、存储字节和通知。 |
+| 54、65 | 高度 54 转出 1,000,000,000 ONT，同时更新 ONG 释放偏移与授权额度。高度 65 通过 ONG `transferFrom` 支付 300,000 ONG。两笔交易均经原有验签入口。核对余额、写入及删除的键、Gas 和通知。 |
+| 1–96 | 每块重新打开 Rust 账本，对照每笔完整回执、Go 实际写集的各项值及整块写集哈希。另在 0、6、7、19、53、54、65、96 检查账户 API。 |
+| 97–131 | 从旧账本副本重放的逐块写集哈希与 Go 相同。高度 132 的交易哈希为 `f6b10544a5bc0af82d3b0274db66b6dd5b0f32f473da438973dbb2548eb52f41`。高度 183 和 202 可验证区块所带的 VBFT 配置。独立重算这两次公网选举仍依赖治理执行。 |
+
+**数据提交与恢复。** 模式 6 在一个持久化 redb 事务中提交区块、索引、原生存储、回执和游标。普通导入先在读快照上执行，再检查账本修订号后提交。单块中任意一笔超出支持范围时，整块的原生变更都不发布。旧库首次打开时在一个事务中从原有区块补算。升级后的 `node check` 会独立重放并校验存储键值、回执、数量、游标和写集哈希。本地 `native-call` 也可从同一高度的已提交数据读取账户余额、授权和 OntID 公钥状态。测试覆盖升级后缺失存储行的检测。[redb 执行与迁移](../../cmd-tools/offline-verifier/src/node/store/execution.rs)
+
+`node status` 的 `height` 是已保存区块高度，`native_state_height` 是从受信创世开始连续覆盖的原生状态高度。`native_write_set_hash` 对该高度按 Go 的键序和原始存储编码计算，删除也计入哈希。整链执行根仍待验证，`executed_height` 维持为空。独立高位锚点没有原生状态游标。
+
+**执行范围。** 当前区块路径支持有限的 Go 构造器字面量调用、零 GasPrice、单个已验证见证组（含门限多签组），覆盖旧 OntID 的公钥注册、Auth 两种角色分配，以及 ONT/ONG 的 `transfer` 和 `transferFrom`。分支条件对非空块要求位于该网络新版 OntID 激活前。Polaris 从创世即使用新版，以上连续执行结果仅适用于主网样本。System 合约的 EVM 预编译桥另增加了地址 1 的 `ECRECOVER`，在两网本地 Go 原生合约用例中对照了合法签名、两种 S 编码、无效输入、返回值和剩余 Gas。
+
+本机从 Go 仓库内的验证器目录运行以下命令。长回放应将 `COPY.redb` 替换为已停止写入的历史账本副本。线上同步可继续保持暂停。
+
+```sh
+cargo build --release --locked
+python3 -B build_native_reference.py /tmp/ont-go-reference --test-genesis-sync --test-native --test-vbft
+./target/release/ont-offline-verify node status COPY.redb
+./target/release/ont-offline-verify node export COPY.redb | /tmp/ont-go-reference --replay
+```
+
+仍需补齐公网治理注册、奖励与换届，通用 NeoVM、WASM 和 EVM 的带状态执行及 Gas，完整状态根与跨链证明、高位 P2P 区块服务、交易池状态校验和依赖执行的外部 API。跨主网与 Polaris 硬分叉的全历史差分仍待完成。
+
 ## 由链上委托驱动的 VBFT 换届（2026-12-01）
 
 本地创世的 `--governance POOL.json` 现在接受可选的 `balances` 对象。键为 20 字节地址的小写 wire hex，值为初始可用的整数 ONT。配置该字段后，候选人的 `stake` 作为自有质押存入治理托管余额。节点在普通块中执行签名委托，在换届块中用**已提交父块**的治理视图、交易哈希及各候选人的 `InitPos + TotalPos` 独立推导成员和席位。新委员会从下一高度生效。省略 `balances` 的创世沿用固定权益规则。[治理状态](../../cmd-tools/offline-verifier/src/node/native/staking.rs) · [委员会计算](../../cmd-tools/offline-verifier/src/node/vbft/governance.rs)
@@ -190,7 +220,7 @@ python3 -B build_native_reference.py "$work/go-ref" --test-vbft
 
 - Go 在本地执行创世至高度 96。Rust 通过 Go TCP 握手、请求并提交后续 96 块，逐高度核对块哈希和交易顺序。换方向连接后，Go 可读取 Rust 返回的区块头与区块。分别使用旧握手和带身份交换的握手运行同一套 96 块对照。
 - 两个 Rust 节点通过 TCP 同步高度 183 的换届块及 184 的继任委员会签名块。三个 Rust 节点通过 DHT 地址查询发现其他节点，并传播同一笔已签名 EIP-155 交易。重启后仍可读到待处理交易。
-- 创世和高度 6 分别对照初始 ONT 账户、ONG 储备账户及空地址的 Ontology RPC、REST、WS、GraphQL 和 Ethereum RPC 结果。高度 7 纳入创世后第一笔交易，余额接口返回状态不可用。通用 API 回归另覆盖 60 个固定区块、6,475 笔交易，其中 14 个 Ethereum RPC 交易对象与 Go 相同。
+- 创世和高度 6 分别对照初始 ONT 账户、ONG 储备账户及空地址的 Ontology RPC、REST、WS、GraphQL 和 Ethereum RPC 结果。初版在高度 7 遇到首笔交易时返回状态不可用；模式 6 的验证结果见文首。通用 API 回归另覆盖 60 个固定区块、6,475 笔交易，其中 14 个 Ethereum RPC 交易对象与 Go 相同。
 
 Rust 独立构建只需要该项目和 Cargo 依赖。Go 差分命令需在对应的 Ontology Go 源码树内运行。
 
@@ -274,15 +304,15 @@ curl -s -H 'Content-Type: application/json' -d '{"query":"{ getBlockByHeight(hei
 | `getmempooltxcount`、`getmempooltxhashlist`、`getmempooltxstate` | 读取本机交易池。Go 的哈希列表在 JSON 中编码为每项 32 个整数。Rust 同步验签，待验证队列计数为 0，状态只列实际完成的 stateless 校验。 |
 | `sendrawtransaction` | REST、RPC、WS 均可提交。重复入池幂等。链上余额、已执行账户 nonce、预执行及细分拒绝码仍有差异。TCP 支持交易广播。请求预执行会明确报错，交易不会入池。 |
 | `getgasprice` | 按 Go 的 101 个高度窗口寻找最近非空块并取交易 gas 价格的整数均值。需回退到治理状态及节点 gas 配置时返回错误。 |
-| REST `getallapi`、WS `heartbeat`、`getsessioncount`、`subscribe` | REST 返回实际登记的 GET 路由。每个 WS 会话可订阅已提交区块原文、区块 JSON 和交易哈希列表。超过 256 块积压时关闭会话，客户端可按最后收到的高度补查。请求订阅执行事件返回错误。 |
-| `getbalance`、`getbalancev2`、RPC `getbalancesv2` | 支持固定创世及其后连续空块。一次读取固定高度，批量查询保留地址顺序及重复项。后继区块含交易时返回执行状态不可用。 |
+| REST `getallapi`、WS `heartbeat`、`getsessioncount`、`subscribe` | REST 返回实际登记的 GET 路由。每个 WS 会话可订阅已提交区块原文、区块 JSON 和交易哈希列表。超过 256 块积压时关闭会话，客户端可按最后收到的高度补查。原生状态覆盖链尖时支持订阅执行事件，可按 `ContractsFilter` 筛选；跨入未覆盖高度时向会话报告 45001，并停止该事件订阅。 |
+| `getbalance`、`getbalancev2`、RPC `getbalancesv2` | 从原生执行覆盖的链尖读取余额。一次批量查询使用同一读快照，并保留地址顺序及重复项。 |
 | `getallowance`、`getallowancev2` | 从已知代币状态读取指定资产、授权人和被授权人的额度。JSON-RPC 的 V2 名称沿用 Go 的旧单位；REST 的 `/allowancev2/` 也由 Go 的旧处理器响应，Action 为 `getallowance`。WebSocket 的 V2 动作使用最小单位。金额均为十进制字符串。 |
 | `getunboundong`、`getgrantong` | 前者读取 ONT 合约已授予该地址的 ONG 额度，后者使用持有人整数 ONT 余额、账户上次释放偏移和查询时钟，按所在网络的截止时间计算累计待释放量。两者使用 10⁻⁹ ONG 为单位。 |
 | `getoep4balance` | 待接入 OEP-4 合约执行状态。 |
-| `getstorage`、`getcontractstate`、`getsmartcodeevent` | 待实现可提交的 NeoVM/WASM 执行状态、合约注册表和每笔执行通知。现有 WASM 命令只能预执行其支持的只读调用。 |
+| `getstorage`、`getcontractstate`、`getsmartcodeevent` | 原生状态覆盖的链尖支持 ONT、ONG、OntID、Auth 存储和六份创世部署信息；可按区块高度或交易哈希查询已覆盖的创世后回执。 |
 | `getcrosschainmsg`、`getcrossstatesproof`、`getcrossstatesleafhashes` | 待持久化跨链执行结果、消息签名及专用证明树。 |
 
-2026-12-01 在本机 ARM64 上使用 Go 的实际 JSON-RPC、REST、WebSocket 处理器对照了上述四个授权与释放接口。主网样本覆盖高度 0、6 的创世持币地址、ONT 合约和空地址，包括混合大小写资产名、Base58、40 位显示顺序 hex 及非法参数。四个新方法在两处高度共对照 150 份接口响应。两端以查询时钟计算，创世持币地址在这两处高度的 `getgrantong` 均返回 `"285897600000000000"`（10⁻⁹ ONG）；这是对该历史余额的释放估算。两个释放查询在 JSON-RPC 只接受 Base58，在 REST 和 WebSocket 也接受地址 hex。原生合约差分另覆盖正数授权和 V2 小数精度。本地 redb 只在固定创世到连续空块期间能确定这些余额。高度 7 出现首笔后继交易后，四个接口均返回 45001，直到有相应的已验证执行状态才可提供链尖数据。[接口对照用例](../../cmd-tools/offline-verifier/reference/api_test.go) · [代币计算](../../cmd-tools/offline-verifier/src/node/native/token.rs)
+2026-12-01 在本机 ARM64 上使用 Go 的实际 JSON-RPC、REST、WebSocket 处理器对照了上述四个授权与释放接口。主网样本覆盖高度 0、6 的创世持币地址、ONT 合约和空地址，包括混合大小写资产名、Base58、40 位显示顺序 hex 及非法参数。四个新方法在两处高度共对照 150 份接口响应。两端以查询时钟计算，创世持币地址在这两处高度的 `getgrantong` 均返回 `"285897600000000000"`（10⁻⁹ ONG）；这是对该历史余额的释放估算。两个释放查询在 JSON-RPC 只接受 Base58，在 REST 和 WebSocket 也接受地址 hex。原生合约差分另覆盖正数授权和 V2 小数精度。此处记录初版测试。现有 redb 状态游标已覆盖首笔转账和 ONG 领取，实测范围见文首。[接口对照用例](../../cmd-tools/offline-verifier/reference/api_test.go) · [代币计算](../../cmd-tools/offline-verifier/src/node/native/token.rs)
 
 标准 REST 路径可查询 `GET /api/v1`。例如 `/api/v1/block/details/hash/{hash}`、`/api/v1/transaction/{hash}`、`/api/v1/block/height/txhash/{hash}` 与 `/api/v1/merkleproof/{hash}`。RPC 错误保留 Ontology 的数字 `error`、`desc` 和 `result`。未知方法使用 Go 的 42001 / -32601 信封。Rust 对部分越界数值、超限请求及错误类型采用严格解析。全量 Go 错误字符串兼容仍待验证。[Go REST 注册表](../../http/restful/restful/server.go) · [Go RPC 注册表](../../http/jsonrpc/rpc_server.go) · [Rust 分发](../../cmd-tools/offline-verifier/src/node/api.rs)
 
@@ -297,7 +327,7 @@ GraphQL 加载随 Rust 源码交付的 Go SDL 副本，由 Rust GraphQL 引擎�
 | `eth_getTransactionByHash`、`eth_pendingTransactions`、`eth_pendingTransactionsByHash`、`eth_sendRawTransaction`、`eth_gasPrice` | 已确认的 EIP-155 交易包含发送方、块内序号、以 wei 表示的价格和签名。提交和 gas 价格回退具有上表所述的执行状态限制。Rust 的 pending 查询读取其持久化池，Go 的对应方法读取仍在验证的队列，交易可见的时间窗口有差异。 |
 | `eth_getBlockByHash/ByNumber` | 支持 Go 新建主网库开始存储 Bloom 之前的区块，以及其后的纯原生交易区块。Go 仅从 EIP-155 receipt 生成块 Bloom；到达 Bloom 索引高度且块内含 EIP-155 时，明确返回缺少收据错误。按 Go 当前枚举约定，`"0x0"`、`"latest"`、`"pending"` 均指向链尖，`"earliest"` 取高度 1，创世块可按哈希查询。 |
 | 按块及下标查 uncle、`eth_sign`、`eth_sendTransaction`、`eth_getProof` | 合法参数的 uncle 查询按 Go 返回 null；后三个方法按原版返回“不支持”错误。按块及下标查交易仍待实现。 |
-| `eth_getBalance`、`eth_getStorageAt`、`eth_getCode`、`eth_getTransactionCount` | 在创世及后续连续空块读取当前 ONG 最小单位余额与空 EVM 账户。其后返回 -32000。 |
+| `eth_getBalance`、`eth_getStorageAt`、`eth_getCode`、`eth_getTransactionCount` | 在原生执行覆盖的链尖读取已提交的 ONG 最小单位余额。该前缀没有 EVM 账户变更，超出覆盖范围时返回 -32000。 |
 | `eth_call`、`eth_estimateGas` | 待实现原生 EVM 执行。 |
 | 交易收据、交易日志、日志筛选器、区块与交易筛选器、Ethereum 订阅、`debug_traceCall` | 待补日志索引、筛选器生命周期与 EVM tracing。 |
 

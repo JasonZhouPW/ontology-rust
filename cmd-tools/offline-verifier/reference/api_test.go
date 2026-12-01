@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 
 	"net/http"
 	"net/http/httptest"
@@ -297,6 +299,17 @@ func compareTokenAPIs(t *testing.T, binary, db string, owner common.Address) {
 		}
 		require.Equal(t, wres(goWS), wres(ws), "WS %s %v", method, params)
 	}
+	for _, contract := range []common.Address{utils.OntContractAddress, utils.OngContractAddress, utils.OntIDContractAddress, utils.AuthContractAddress, utils.ParamContractAddress, utils.GovernanceContractAddress, {}} {
+		for _, addr := range []common.Address{contract, common.AddressFromVmCode(contract[:])} {
+			for _, verbose := range []int{0, 1} {
+				params := []interface{}{addr.ToHexString(), verbose}
+				req := map[string]interface{}{"id": 1, "jsonrpc": "2.0", "method": "getcontractstate", "params": params}
+				require.Equal(t, post(ont.URL, req), post(base, req))
+				path := fmt.Sprintf("/api/v1/contract/%s?raw=%d", addr.ToHexString(), 1-verbose)
+				require.Equal(t, read(client.Get(handlers.URL+path)), read(client.Get(base+path)))
+			}
+		}
+	}
 	for _, a := range []common.Address{owner, utils.OntContractAddress, {}} {
 		addr := a.ToBase58()
 		for _, method := range []string{"getbalance", "getbalancev2", "getgrantong", "getunboundong"} {
@@ -321,10 +334,23 @@ func compareTokenAPIs(t *testing.T, binary, db string, owner common.Address) {
 			require.Equal(t, post(ethServer.URL, req), post(base+"/eth", req), m)
 		}
 	}
+	// Compare the same persisted account through the command-line native ABI.
+	arg := common.NewZeroCopySink(nil)
+	utils.EncodeAddress(arg, owner)
+	nativeOut, err := exec.Command(binary, "node", "native-call", db, hex.EncodeToString(utils.OntContractAddress[:]), "balanceOf", hex.EncodeToString(arg.Bytes())).Output()
+	require.NoError(t, err)
+	resp := post(ont.URL, map[string]interface{}{"id": 1, "jsonrpc": "2.0", "method": "getbalance", "params": []string{owner.ToBase58()}}).(map[string]interface{})
+	amount, ok := new(big.Int).SetString(resp["result"].(map[string]interface{})["ont"].(string), 10)
+	require.True(t, ok)
+	require.Equal(t, hex.EncodeToString(common.BigIntToNeoBytes(amount)), strings.TrimSpace(string(nativeOut)))
 	grantRequest := map[string]interface{}{"id": 1, "jsonrpc": "2.0", "method": "getgrantong", "params": []string{owner.ToBase58()}}
 	grant := post(ont.URL, grantRequest).(map[string]interface{})
 	require.Equal(t, json.Number("0"), grant["error"])
-	require.NotEqual(t, "0", grant["result"])
+	if ledger.DefLedger.GetCurrentBlockHeight() < 54 {
+		require.NotEqual(t, "0", grant["result"])
+	} else {
+		require.Equal(t, "0", grant["result"])
+	}
 	fmt.Printf("holder grant at height %d: %s (10^-9 ONG)\n", ledger.DefLedger.GetCurrentBlockHeight(), grant["result"])
 	for _, method := range []string{"getgrantong", "getunboundong"} {
 		for _, addr := range []string{owner.ToHexString(), "invalid"} {

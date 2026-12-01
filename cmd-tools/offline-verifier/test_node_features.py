@@ -194,6 +194,7 @@ def rotation(folder):
     assert json.loads(cli("status", early)) == {
         "height": 184, "hash": "505aea5d919fc1902f0195a8e0645b2e8c6e724178ed5cdd7b99f67ad89bc8dd",
         "anchor_height": 182, "executed_height": None,
+        "native_state_height": None, "native_write_set_hash": None,
         "vbft_config_height": 183,
     }
     cli("init", db, 21045688, "0ac4e01e721633c84f47b8a86d9ba08fd842807bff5626bf1058f68eb71a31ca",

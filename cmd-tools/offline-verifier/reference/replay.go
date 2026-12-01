@@ -3,11 +3,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ontio/ontology/core/store"
+	api "github.com/ontio/ontology/http/base/common"
 	"io"
 	"os"
+	"reflect"
 
 	"github.com/ontio/ontology/common/config"
 	"github.com/ontio/ontology/common/constants"
@@ -22,11 +26,44 @@ import (
 )
 
 type replayRow struct {
-	Height       uint32
-	Hash         string
-	Raw          []byte
-	Txs          []string
-	ActiveConfig *vconfig.ChainConfig
+	Height         uint32
+	Hash           string
+	Raw            []byte
+	Txs            []string
+	ActiveConfig   *vconfig.ChainConfig
+	NativeReceipts json.RawMessage `json:"native_receipts"`
+	NativeChange   *string         `json:"native_write_set_hash"`
+}
+
+func compareReceipts(raw json.RawMessage, result store.ExecuteResult) error {
+	expected := make([]api.ExecuteNotify, 0, len(result.Notify))
+	for _, n := range result.Notify {
+		_, event := api.GetExecuteNotify(n)
+		expected = append(expected, event)
+	}
+	want, err := json.Marshal(expected)
+	if err != nil {
+		return err
+	}
+	decode := func(b []byte) (interface{}, error) {
+		var v interface{}
+		d := json.NewDecoder(bytes.NewReader(b))
+		d.UseNumber()
+		err := d.Decode(&v)
+		return v, err
+	}
+	a, err := decode(raw)
+	if err != nil {
+		return err
+	}
+	b, err := decode(want)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(a, b) {
+		return errors.New("Go/Rust transaction receipts differ")
+	}
+	return nil
 }
 
 func replayRows(opts []string) error {
@@ -69,6 +106,7 @@ func replayRows(opts []string) error {
 			return err
 		}
 		defer os.RemoveAll(dir)
+		config.DefConfig.Common.EnableEventLog = true
 		events.Init()
 		ledger.DefLedger, err = ledger.InitLedger(dir, constants.STATE_HASH_HEIGHT_MAINNET, keys, first)
 		if err != nil {
@@ -77,7 +115,7 @@ func replayRows(opts []string) error {
 		defer ledger.DefLedger.Close()
 	}
 	decoder := json.NewDecoder(os.Stdin)
-	blocks, txs := 0, 0
+	blocks, txs, nativeBlocks, nativeTxs := 0, 0, 0, 0
 	for {
 		var row replayRow
 		err := decoder.Decode(&row)
@@ -120,6 +158,19 @@ func replayRows(opts []string) error {
 				if err != nil {
 					return fmt.Errorf("execute %d: %w", h.Height, err)
 				}
+				if row.NativeChange != nil {
+					if *row.NativeChange != result.Hash.ToHexString() {
+						return fmt.Errorf("Go/Rust native write set differs at %d", h.Height)
+					}
+					if int(h.Height) != nativeBlocks+1 {
+						return fmt.Errorf("discontinuous native coverage at %d", h.Height)
+					}
+					if err := compareReceipts(row.NativeReceipts, result); err != nil {
+						return fmt.Errorf("receipts at %d: %w", h.Height, err)
+					}
+					nativeTxs += len(result.Notify)
+					nativeBlocks++
+				}
 				if err := ledger.DefLedger.SubmitBlock(block, nil, result); err != nil {
 					return fmt.Errorf("submit %d: %w", h.Height, err)
 				}
@@ -160,7 +211,7 @@ func replayRows(opts []string) error {
 	if previous == nil {
 		return errors.New("empty replay")
 	}
-	fmt.Printf("MATCH %d %s blocks=%d txs=%d config=%d changes=%v\n", previous.Header.Height, previous.Hash().ToHexString(), blocks, txs, active, rotations)
+	fmt.Printf("MATCH %d %s blocks=%d txs=%d config=%d changes=%v native_write_sets=%d native_receipts=%d\n", previous.Header.Height, previous.Hash().ToHexString(), blocks, txs, active, rotations, nativeBlocks, nativeTxs)
 	return nil
 }
 

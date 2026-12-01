@@ -348,6 +348,30 @@ fn create_cross_chain_tx(s: &mut Storage, c: &mut Context, r: &mut Reader) -> No
     Ok(vec![1])
 }
 
+fn ecrecover(input: &[u8]) -> Option<[u8; 32]> {
+    use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+    use sha3::{Digest, Keccak256};
+    let mut padded = [0u8; 128];
+    let n = input.len().min(padded.len());
+    padded[..n].copy_from_slice(&input[..n]);
+    if padded[32..63] != [0; 31] || !matches!(padded[63], 27 | 28) {
+        return None;
+    }
+    let mut parity = padded[63] == 28;
+    let mut sig = Signature::from_slice(&padded[64..]).ok()?;
+    if let Some(low) = sig.normalize_s() {
+        sig = low;
+        parity = !parity;
+    }
+    let key =
+        VerifyingKey::recover_from_prehash(&padded[..32], &sig, RecoveryId::new(parity, false))
+            .ok()?;
+    let mut address: [u8; 32] =
+        Keccak256::digest(&key.to_encoded_point(false).as_bytes()[1..]).into();
+    address[..12].fill(0);
+    Some(address)
+}
+
 // These EVM precompiles have identical addresses and gas schedules in both network profiles.
 fn precompile(s: &mut Storage, c: &mut Context, r: &mut Reader) -> NodeResult<Vec<u8>> {
     use sha2::{Digest, Sha256};
@@ -358,6 +382,7 @@ fn precompile(s: &mut Storage, c: &mut Context, r: &mut Reader) -> NodeResult<Ve
     c.caller.ok_or("evmInvoke requires a calling contract")?;
     let words = (input.len() as u64).div_ceil(32);
     let (base, per_word) = match target {
+        a if a == address(1) => (3000, 0),
         a if a == address(2) => (60, 12),
         a if a == address(3) => (600, 120),
         a if a == address(4) => (15, 3),
@@ -372,6 +397,7 @@ fn precompile(s: &mut Storage, c: &mut Context, r: &mut Reader) -> NodeResult<Ve
         token::normalize_ong(s, &addr)?
     }
     Ok(match target[19] {
+        1 => ecrecover(input).map(Vec::from).unwrap_or_default(),
         2 => Sha256::digest(input).to_vec(),
         3 => {
             let mut out = vec![0; 12];

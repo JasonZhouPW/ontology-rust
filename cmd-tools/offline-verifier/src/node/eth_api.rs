@@ -219,8 +219,8 @@ fn single(store: &Store, req: &Value, peers: PeerStatus) -> NodeResult<Option<Va
             if !block_ref || (method == "eth_getStorageAt" && !args[1].is_string()) {
                 return reply(-32602, "invalid state query");
             }
-            // Like Go, these methods read current state. Only the unchanged genesis prefix
-            // has a known complete token distribution and an empty Ethereum account trie.
+            // These methods use the current ONG balance. The covered native prefix
+            // contains no EVM account creations or nonce changes.
             let Some((_, _, ong)) = store.token_balances(owner, true)? else {
                 return reply(-32000, "execution state unavailable at ledger tip");
             };
