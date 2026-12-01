@@ -9,6 +9,7 @@ p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 sha2 = "0.10"
 semver = "1"
 getrandom = "0.3"
+zeroize = "1"
 ripemd = "0.1"
 hex = "0.4"
 k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }

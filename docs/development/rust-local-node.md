@@ -2,6 +2,31 @@
 
 Rust 节点默认使用 Ontology 主网，启动时可用 `--network polaris` 选择测试网。两网均内置创世块，也支持指定可信锚点，支持 Ontology TCP 节点发现、回环 HTTP 同步、VBFT 跟随验证、持久化交易池和 WASM 合约预执行。区块导入、网络同步和交易入池复用 Rust 解码及验签代码，运行时无需 Go 进程。通过 `node` 子命令操作。[命令入口](../../cmd-tools/offline-verifier/src/node/mod.rs)
 
+## VBFT 角色选择与本地提交票重放（2026-12-01）
+
+`node vbft-round DB` 从同一个 redb 读快照读取父块、父块的 VRF 和该轮生效的委员会，输出下一高度有序的 `proposers`、`endorsers`、`committers`。换届块由旧委员会认证，从下一高度起使用新配置。历史重放按目标块的父块查找配置。主网配置块 20,985,689 和 21,045,689 都使用 15 个成员及容错参数 C=6，角色选择须兼容这组参数。角色列表表示候选顺序，实际在线主提案人还取决于连接状态和超时。[角色选择](../../cmd-tools/offline-verifier/src/node/vbft/round.rs)
+
+`node vbft-journal-init JOURNAL COMPRESSED_PUBLIC_KEY_HEX` 创建绑定网络及 P-256 压缩公钥的独立 redb 文件。测试工具可将 32 字节原始私钥写入 `node vbft-commit-replay DB JOURNAL HEIGHT` 的标准输入，关闭输入后读取输出的 JSON。该入口要求已认证的父配置、已存储的后继块、候选提案者和本轮提交者。它为指定块生成一张新的普通提交票（`CommitForEmpty=false`，附加背书为空），仅输出序列化后的消息。封存区块没有保存原始投票时的空块标志或背书集合，因此输出不能用于还原历史现场的票。此入口供本地测试密钥使用。节点服务仍以跟随者身份运行。[签名入口](../../cmd-tools/offline-verifier/src/node/vbft/signer.rs)
+
+签名器在产生签名前，以 redb 的 Immediate 持久性和两阶段提交写入高度及待签决定的摘要。重启后，同高度同决定可得到相同的签名消息，同高度冲突及低于已签高度的请求均被拒绝。账本和签名日志可独立打开。同一网络和密钥的所有进程必须共用同一份最新日志。重建日志、回滚日志快照或在多台机器各用一份副本都会失去这项保护。
+
+本机 ARM64 的 Go/Rust 对照使用固定区块和临时生成的测试密钥，全程离线运行节点。
+
+| 检查 | 结果 |
+|---|---|
+| 历史角色顺序 | 主网下一轮高度 1–97、183–185、21,045,689–21,045,691，以及 Polaris 高度 1，共 104 轮。三类角色列表逐项与 Go 生产函数 `buildPeerRoles` 相同。 |
+| 提交消息 | 在本地四节点测试委员会中，Go 验证 Rust 生成的 P2P 外层签名和内层块哈希签名，重新序列化的字节一致。非当轮提交者、未存储的块、错误网络日志及错误长度的密钥均被拒绝。 |
+| 进程恢复与并发 | 两个 Rust 进程从各自账本读取同高度不同的认证块并竞争同一日志，只有一个产生提交票。重启后原决定重试得到相同字节，冲突决定被拒绝。分别在事务提交前、提交后强制退出进程，验证恢复后可签的决定。该测试覆盖进程中断，未模拟物理断电。 |
+
+独立 Rust 仓库的 release 测试 24 项通过，Clippy 在所有目标上以警告视作错误通过。以下测试从 Go 基线源码树中的 `cmd-tools/offline-verifier` 目录运行。Go 只用于对照；Rust 节点独立构建。[Go 差分用例](../../cmd-tools/offline-verifier/reference/testdata/vbft_sign_test.go)
+
+```sh
+cargo build --release --locked
+cargo test --release --locked
+work=$(mktemp -d)
+python3 -B build_native_reference.py "$work/go-ref" --test-vbft
+```
+
 ## TCP 同步、VBFT 跟随和交易池（2026-11-30）
 
 默认启动只监听本地客户端接口。以下命令在 `cmd-tools/offline-verifier` 下的两个终端运行，分别使用新库。第二个节点通过 Ontology TCP 连接第一个节点。两个节点都从内置创世启动。要测试有高度差的节点，可先用 `node import` 将相应网络的已有连续样本导入第一个库。
@@ -14,7 +39,7 @@ Rust 节点默认使用 Ontology 主网，启动时可用 `--network polaris` �
 | 功能 | 当前实现与边界 |
 |---|---|
 | TCP 发现 | `--p2p` 显式选择监听地址，`--p2p-seed` 可重复指定 IP 和端口。按网络 magic、双 SHA-256 校验和及长度校验消息。支持 Go 旧版兼容握手、地址交换、心跳和重连。会话总数上限 16，待拨号队列上限 64。运行 `node p2p-key` 可生成符合 Go 18 位工作量条件的 P-256 路由公钥，使用 `--p2p-key HEX` 在重启后复用。同支持新版握手的对端交换 `updatekadid`，校验公钥与 nonce，再通过 `findnode/findnodeack` 查询邻居。应答按目标 ID 的 XOR 距离，从已连接节点中选择最多三个地址。 |
-| 区块与 VBFT | 通过 `getheaders` 定位连续区块，通过 `getdata` 按哈希下载。按已提交父块的委员会检查记账人、证书和 VRF，换届与区块原子提交。下一高度的 VBFT commit 消息须通过外层身份签名、提交者及所附背书签名验证，随后可触发下载。该消息本身不能推进账本。主动提案、投票、视图切换及防双签日志尚未实现。 |
+| 区块与 VBFT | 通过 `getheaders` 定位连续区块，通过 `getdata` 按哈希下载。按已提交父块的委员会检查记账人、证书和 VRF，换届与区块原子提交。下一高度的 VBFT commit 消息须通过外层身份签名、提交者及所附背书签名验证，随后可触发下载。该消息本身不能推进账本。本地提交票重放使用独立防双签日志；在线提案、背书、提交及视图切换仍待实现。 |
 | 状态承诺 | 状态树启用后要求收到非零 StateMerkleRoot，并比较内置检查点。若附跨链消息，核对父高度、版本和记账人签名。普通高度的执行根、跨链状态根仍需 VM 执行重算。当前只向其他节点供应状态树启用前的区块；启用后的区块请求返回 `notfound`。 |
 | 交易池 | CLI、REST、WS、Ontology RPC、Ethereum RPC 与 TCP 共用入池逻辑。Gas 价格门槛采用 Go 默认 500，普通交易 Gas 下限 20,000，部署下限 20,000,000，EIP-155 上限 15,000,000。同付款人、同 nonce 的新价格须严格大于旧价格乘 101 再整除 100。区块确认时，在同一 redb 事务中移除已消费 nonce 及以下的待处理交易。尚未按普通区块执行后的余额、链上 nonce 或治理 gasPrice 做完整有状态准入。 |
 | 账本升级 | schema 5 为待处理 EIP-155 增加付款人和 nonce 联合索引。旧池按原入池顺序重建索引，按替换规则保留交易，同步更新字节计数。升级及入池替换都使用单一持久事务，`node check` 校验索引和池内容。 |

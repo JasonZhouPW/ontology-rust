@@ -28,6 +28,9 @@ const USAGE: &str = "Usage: ont-offline-verify [--network mainnet|polaris] node 
   hash DB HEIGHT
   tip DB
   sync DB LOOPBACK_PEER:PORT
+  vbft-round DB
+  vbft-journal-init JOURNAL COMPRESSED_PUBLIC_KEY_HEX
+  vbft-commit-replay DB JOURNAL HEIGHT  (32 raw signing key bytes on stdin)
   enable-vbft DB CONFIG_BLOCK.bin TRUSTED_CONFIG_HASH
   status DB
   submit DB SIGNED_TX.bin
@@ -105,6 +108,22 @@ pub fn run(args: &[OsString]) -> NodeResult<()> {
             let mut store = Store::for_sync(Path::new(db))?;
             http::sync(&mut store, &http::agent(), peer)?;
             show_tip(&store)?;
+        }
+        ["vbft-round", db] => println!("{}", Store::open(Path::new(db), false)?.next_round()?),
+        ["vbft-journal-init", path, key] => {
+            vbft::signer::init(Path::new(path), &hex::decode(key)?)?
+        }
+        ["vbft-commit-replay", db, journal, h] => {
+            let store = Store::open(Path::new(db), false)?;
+            println!(
+                "{}",
+                vbft::signer::replay(
+                    &store,
+                    Path::new(journal),
+                    h.parse()?,
+                    std::io::stdin().lock()
+                )?
+            );
         }
         ["enable-vbft", db, file, hash] => {
             Store::open(Path::new(db), false)?.enable_vbft(&read_block(Path::new(file))?, hash)?;

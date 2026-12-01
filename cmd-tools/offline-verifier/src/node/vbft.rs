@@ -1,3 +1,5 @@
+pub(super) mod round;
+pub(super) mod signer;
 // Mainnet header certificate policy, selected by the height being verified.
 use super::NodeResult;
 use crate::{display, public_key, read_header, Header, Reader};
@@ -168,7 +170,7 @@ pub(super) fn commit_hint(
 fn info(h: &Header) -> NodeResult<Value> {
     Ok(serde_json::from_slice(h.payload)?)
 }
-fn config_height(info: &Value) -> NodeResult<u32> {
+pub(super) fn config_height(info: &Value) -> NodeResult<u32> {
     Ok(info["last_config_block_num"]
         .as_u64()
         .ok_or("missing last config height")?

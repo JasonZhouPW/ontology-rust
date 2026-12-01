@@ -387,6 +387,59 @@ impl Store {
         let (_, cfg) = active(&read, "active")?.ok_or("missing committee")?;
         Ok(vbft::commit_hint(payload, next, &cfg)?.map(|hash| (next, hash)))
     }
+    fn round_after(read: &ReadTransaction, parent_height: u32) -> NodeResult<vbft::round::Round> {
+        let (initial_height, initial) =
+            active(read, "initial")?.ok_or("ledger needs an authenticated VBFT anchor")?;
+        let blocks = read.open_table(BLOCKS)?;
+        let parent = blocks
+            .get(parent_height)?
+            .ok_or("parent height outside local ledger")?;
+        let payload = |raw: &[u8]| -> NodeResult<serde_json::Value> {
+            Ok(serde_json::from_slice(
+                crate::read_header(&mut crate::Reader { rest: raw })?.payload,
+            )?)
+        };
+        let previous = payload(parent.value())?;
+        let cfg = if !previous["new_chain_config"].is_null() {
+            previous["new_chain_config"].clone()
+        } else {
+            let h = vbft::config_height(&previous)?;
+            if h == initial_height {
+                serde_json::from_str(&initial)?
+            } else {
+                if h >= parent_height || h < initial_height {
+                    return Err("incorrect parent configuration height".into());
+                }
+                let block = blocks.get(h)?.ok_or("missing committee configuration")?;
+                payload(block.value())?["new_chain_config"].take()
+            }
+        };
+        vbft::round::Round::from_parent(
+            parent_height.checked_add(1).ok_or("height overflow")?,
+            &previous,
+            &cfg,
+        )
+    }
+    pub fn next_round(&self) -> NodeResult<serde_json::Value> {
+        let read = self.0.begin_read()?;
+        Ok(Self::round_after(&read, head(&read)?.0)?.report())
+    }
+    pub(super) fn certified_commit(
+        &self,
+        height: u32,
+        owner: &[u8],
+    ) -> NodeResult<vbft::signer::Commit> {
+        let read = self.0.begin_read()?;
+        let round = Self::round_after(
+            &read,
+            height.checked_sub(1).ok_or("genesis has no commit vote")?,
+        )?;
+        let blocks = read.open_table(BLOCKS)?;
+        let block = blocks
+            .get(height)?
+            .ok_or("commit replay requires a certified local block")?;
+        round.commit_decision(block.value(), owner)
+    }
     pub fn committee_height(&self) -> NodeResult<Option<u32>> {
         Ok(active(&self.0.begin_read()?, "active")?.map(|v| v.0))
     }
