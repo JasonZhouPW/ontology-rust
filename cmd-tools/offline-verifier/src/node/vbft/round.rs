@@ -5,11 +5,11 @@ use sha2::{Digest, Sha512};
 use std::collections::HashSet;
 
 pub(in crate::node) struct Round {
-    height: u32,
-    committee: Committee,
-    proposers: Vec<u32>,
-    endorsers: Vec<u32>,
-    committers: Vec<u32>,
+    pub(super) height: u32,
+    pub(super) committee: Committee,
+    pub(super) proposers: Vec<u32>,
+    pub(super) endorsers: Vec<u32>,
+    pub(super) committers: Vec<u32>,
 }
 
 impl Round {

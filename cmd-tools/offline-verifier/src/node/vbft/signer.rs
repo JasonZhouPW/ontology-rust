@@ -5,7 +5,8 @@ use crate::{
 };
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use redb::{
-    ConcurrencyMode, Database, Durability, ReadableTable, TableDefinition, WriteTransaction,
+    ConcurrencyMode, Database, Durability, ReadableDatabase, ReadableTable, TableDefinition,
+    WriteTransaction,
 };
 use std::{
     fs::{File, OpenOptions},
@@ -22,7 +23,7 @@ pub(in crate::node) struct Commit {
 }
 
 impl Commit {
-    fn prefix(&self) -> Vec<u8> {
+    pub(super) fn prefix(&self) -> Vec<u8> {
         let mut msg = vec![2]; // Go BlockCommitMessage
         msg.extend(u32::from(self.committer).to_le_bytes());
         msg.extend(self.proposer.to_le_bytes());
@@ -84,7 +85,23 @@ pub(in crate::node) fn init(path: &Path, key: &[u8]) -> NodeResult<()> {
     Ok(())
 }
 
-fn reserve(path: &Path, key: &[u8; 33], height: u32, digest: &Hash) -> NodeResult<()> {
+pub(super) fn watermark(path: &Path, key: &SigningKey) -> NodeResult<(u32, Hash)> {
+    let db = Database::builder()
+        .set_concurrency_mode(ConcurrencyMode::MultiWriter)
+        .open(path)?;
+    let r = db.begin_read()?;
+    let table = r.open_table(STATE)?;
+    let record = table.get(0)?.ok_or("missing signing journal record")?;
+    let (network, owner, height, digest) = record.value();
+    if network != crate::network().id
+        || owner != key.verifying_key().to_encoded_point(true).as_bytes()
+    {
+        return Err("wrong journal network or signer".into());
+    }
+    Ok((height, *digest))
+}
+
+pub(super) fn reserve(path: &Path, key: &[u8; 33], height: u32, digest: &Hash) -> NodeResult<()> {
     let db = Database::builder()
         .set_concurrency_mode(ConcurrencyMode::MultiWriter)
         .open(path)?;
@@ -112,12 +129,36 @@ fn reserve(path: &Path, key: &[u8; 33], height: u32, digest: &Hash) -> NodeResul
     Ok(())
 }
 
-pub(in crate::node) fn replay(
-    store: &Store,
-    path: &Path,
-    height: u32,
-    input: impl Read,
-) -> NodeResult<serde_json::Value> {
+pub(in crate::node) fn local_keygen(path: &Path) -> NodeResult<String> {
+    use std::io::Write;
+    let mut secret = Zeroizing::new([0u8; 32]);
+    let key = loop {
+        getrandom::fill(&mut *secret).map_err(|_| "signing key generation failed")?;
+        if let Ok(k) = SigningKey::from_slice(&secret[..]) {
+            break k;
+        }
+    };
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options.open(path)?;
+    f.write_all(&secret[..])?;
+    f.sync_all()?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(parent)?.sync_all()?;
+    Ok(hex::encode(
+        key.verifying_key().to_encoded_point(true).as_bytes(),
+    ))
+}
+
+pub(in crate::node) fn read_key(input: impl Read) -> NodeResult<SigningKey> {
     let mut buf = Zeroizing::new([0u8; 33]);
     let mut input = input.take(33);
     input
@@ -126,7 +167,16 @@ pub(in crate::node) fn replay(
     if input.read(&mut buf[32..])? != 0 {
         return Err("expected 32 raw signing key bytes on stdin".into());
     }
-    let key = SigningKey::from_slice(&buf[..32]).map_err(|_| "invalid P-256 signing key")?;
+    SigningKey::from_slice(&buf[..32]).map_err(|_| "invalid P-256 signing key".into())
+}
+
+pub(in crate::node) fn replay(
+    store: &Store,
+    path: &Path,
+    height: u32,
+    input: impl Read,
+) -> NodeResult<serde_json::Value> {
+    let key = read_key(input)?;
     let encoded = key.verifying_key().to_encoded_point(true);
     let vote = store.certified_commit(height, encoded.as_bytes())?;
     let msg = vote.prefix();

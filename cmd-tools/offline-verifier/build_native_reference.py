@@ -78,6 +78,7 @@ with tempfile.TemporaryDirectory() as directory:
 
     if args.test_vbft:
         package = root.parents[1] / "consensus/vbft"
+        files[str(package / "zz_rust_live_test.go")] = str(root / "reference/testdata/vbft_live_test.go")
         files[str(package / "zz_rust_sign_test.go")] = str(root / "reference/testdata/vbft_sign_test.go")
         overlay.write_text(json.dumps({"Replace": files}))
         subprocess.run(["go", "test", "-count=1", "-overlay", str(overlay), "-run", "^TestRustVBFT", "-v", "./consensus/vbft"],

@@ -2,11 +2,76 @@
 
 Rust 节点默认使用 Ontology 主网，启动时可用 `--network polaris` 选择测试网。两网均内置创世块，也支持指定可信锚点，支持 Ontology TCP 节点发现、回环 HTTP 同步、VBFT 跟随验证、持久化交易池和 WASM 合约预执行。区块导入、网络同步和交易入池复用 Rust 解码及验签代码，运行时无需 Go 进程。通过 `node` 子命令操作。[命令入口](../../cmd-tools/offline-verifier/src/node/mod.rs)
 
+## 四节点本地 VBFT 出块（2026-12-01）
+
+显式选择 `--network local:GENESIS.bin` 并给 `node serve` 加上 `--vbft-validator JOURNAL`，节点会通过回环 TCP 提案、背书和广播提交票。四节点委员会需要同一个块哈希上的三个不同成员签名，并收到至少一张提交票，才会封存区块。封存后走相同的账本导入路径，校验父块、区块根、证书与 VRF，并原子写入 redb。普通主网和 Polaris 服务仍按跟随节点运行。[在线共识实现](../../cmd-tools/offline-verifier/src/node/vbft/live.rs)
+
+- **提案**。接收节点用本地父块和 Merkle 索引重建空交易块，校验普通块和空块两个哈希、提案者的两个签名、P2P 信封及 VRF。接收时间戳须晚于父块且最多领先本机时间十分钟。Rust 本地提案者使用父块时间加一秒，并使用带独立域标识的确定性 VRF 随机数，因此重启能重新生成原提案。
+- **投票和恢复**。签名前按网络、公钥、高度和块决定检查同一个持久化日志，覆盖提案、背书和提交。重启后只可继续为该高度已锁定的块签名。重复消息和重复签名人不会增加法定人数。各会话共用容量 128 的输入队列，单条本地共识消息上限 16 KiB。节点周期性重广播已验证消息，保留上一轮消息至多十秒。
+- **提案者超时**。本地轮次运行一秒后启用第一候选人，随后每五秒再启用一位后备候选人。首选节点离线时，后备节点可以完成出块。这套本地定时策略尚未覆盖 Go 的全部超时事件；若网络分区使成员已锁定不同提案，恢复连接后仍可能缺少足够签名。
+- **执行范围**。该路径主动签署普通空交易块。本地网络使用独立创世文件、账本标识和 TCP 消息 magic。当达到 `MaxBlockChangeView` 时，节点在日志中报告等待治理执行，停止主动签名。含用户交易的提案、治理换届提案、独立空块回退票，以及状态根提交仍待接入。未知的执行状态不会被用于主动出块。
+
+### 本机复现
+
+在 `cmd-tools/offline-verifier` 目录下，以下 Bash 示例启动四个进程，在高度 4 需要治理交易时停在高度 3。示例核对四个 tip 后关闭后台进程，日志与数据库保留在输出的临时目录中。关闭示例后，重启同一密钥应复用其最新签名日志。
+
+```bash
+(
+set -e
+cargo build --release --locked
+B=./target/release/ont-offline-verify
+work=$(mktemp -d)
+echo "$work"
+pubs=()
+for i in 0 1 2 3; do
+  pubs+=("$("$B" node vbft-local-keygen "$work/$i.key")")
+done
+"$B" node vbft-local-genesis 1700000000 4 "${pubs[@]}" > "$work/genesis.bin"
+net="local:$work/genesis.bin"
+pids=()
+trap 'for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done' EXIT
+for i in 0 1 2 3; do
+  "$B" --network "$net" node vbft-journal-init "$work/$i.votes" "${pubs[i]}"
+  "$B" --network "$net" node serve "$work/$i.redb" 127.0.0.1:0 \
+    --p2p "127.0.0.1:$((24000+i))" --p2p-seed 127.0.0.1:24000 \
+    --vbft-validator "$work/$i.votes" < "$work/$i.key" > "$work/$i.log" 2>&1 &
+  pids+=("$!")
+done
+for ((attempt=0; attempt<90; attempt++)); do
+  tips=()
+  for i in 0 1 2 3; do
+    tips+=("$("$B" --network "$net" node tip "$work/$i.redb" 2>/dev/null || true)")
+  done
+  if [[ ${tips[0]} == "3 "* && ${tips[1]} == "${tips[0]}" && ${tips[2]} == "${tips[0]}" && ${tips[3]} == "${tips[0]}" ]]; then
+    echo "${tips[0]}"
+    break
+  fi
+  sleep 1
+done
+[[ $attempt -lt 90 ]]
+)
+```
+
+另一个终端可用 `--network local:/完整路径/genesis.bin node tip /完整路径/0.redb` 检查高度及哈希。
+
+### ARM64 本地对照
+
+四个独立 Rust 进程对三个连续块取得相同哈希。第一高度先让首选提案者离线，让后备提案者单独广播，再在形成法定人数前终止其进程。它重启后广播的提案字节相同。其余节点加入后完成提交，首选节点重新上线并追平。Go 对端通过 TCP 解码、验签三类共识消息，并独立核对各块的父哈希、VRF、不同签名人和紧凑 Merkle 树根。
+
+反向测试使用 Go 密钥和 Go 的 VRF 实现构造提案，使用当前时间戳。Rust 重建并背书，Go 验证该背书并发回含背书集合的提交票。Rust 入账的块哈希等于 Go 预先计算的哈希。两个节点可能为同一块收集到不同的有效证书。重复导入时仍校验原高度的委员会和逐字节相同的交易体，保留首次写入的区块；票数不足的替代证书会被拒绝。测试覆盖消息级互通，未运行完整的 Go 验证人集群。独立 Rust 仓库通过 25 项 release 测试及严格 Clippy 检查。原有 104 轮历史角色对照、两种 TCP 握手下的 96 块回环同步和客户端接口回归一并通过。[Go 互操作测试](../../cmd-tools/offline-verifier/reference/testdata/vbft_live_test.go)
+
+```sh
+cargo test --release --locked
+cargo build --release --locked
+work=$(mktemp -d)
+python3 -B build_native_reference.py "$work/go-ref" --test-genesis-sync --test-vbft
+```
+
 ## VBFT 角色选择与本地提交票重放（2026-12-01）
 
 `node vbft-round DB` 从同一个 redb 读快照读取父块、父块的 VRF 和该轮生效的委员会，输出下一高度有序的 `proposers`、`endorsers`、`committers`。换届块由旧委员会认证，从下一高度起使用新配置。历史重放按目标块的父块查找配置。主网配置块 20,985,689 和 21,045,689 都使用 15 个成员及容错参数 C=6，角色选择须兼容这组参数。角色列表表示候选顺序，实际在线主提案人还取决于连接状态和超时。[角色选择](../../cmd-tools/offline-verifier/src/node/vbft/round.rs)
 
-`node vbft-journal-init JOURNAL COMPRESSED_PUBLIC_KEY_HEX` 创建绑定网络及 P-256 压缩公钥的独立 redb 文件。测试工具可将 32 字节原始私钥写入 `node vbft-commit-replay DB JOURNAL HEIGHT` 的标准输入，关闭输入后读取输出的 JSON。该入口要求已认证的父配置、已存储的后继块、候选提案者和本轮提交者。它为指定块生成一张新的普通提交票（`CommitForEmpty=false`，附加背书为空），仅输出序列化后的消息。封存区块没有保存原始投票时的空块标志或背书集合，因此输出不能用于还原历史现场的票。此入口供本地测试密钥使用。节点服务仍以跟随者身份运行。[签名入口](../../cmd-tools/offline-verifier/src/node/vbft/signer.rs)
+`node vbft-journal-init JOURNAL COMPRESSED_PUBLIC_KEY_HEX` 创建绑定网络及 P-256 压缩公钥的独立 redb 文件。测试工具可将 32 字节原始私钥写入 `node vbft-commit-replay DB JOURNAL HEIGHT` 的标准输入，关闭输入后读取输出的 JSON。该入口要求已认证的父配置、已存储的后继块、候选提案者和本轮提交者。它为指定块生成一张新的普通提交票（`CommitForEmpty=false`，附加背书为空），仅输出序列化后的消息。封存区块没有保存原始投票时的空块标志或背书集合，因此输出不能用于还原历史现场的票。此入口供本地测试密钥使用。主网和 Polaris 节点服务以跟随者身份运行，本地验证人模式见上节。[签名入口](../../cmd-tools/offline-verifier/src/node/vbft/signer.rs)
 
 签名器在产生签名前，以 redb 的 Immediate 持久性和两阶段提交写入高度及待签决定的摘要。重启后，同高度同决定可得到相同的签名消息，同高度冲突及低于已签高度的请求均被拒绝。账本和签名日志可独立打开。同一网络和密钥的所有进程必须共用同一份最新日志。重建日志、回滚日志快照或在多台机器各用一份副本都会失去这项保护。
 
@@ -39,7 +104,7 @@ python3 -B build_native_reference.py "$work/go-ref" --test-vbft
 | 功能 | 当前实现与边界 |
 |---|---|
 | TCP 发现 | `--p2p` 显式选择监听地址，`--p2p-seed` 可重复指定 IP 和端口。按网络 magic、双 SHA-256 校验和及长度校验消息。支持 Go 旧版兼容握手、地址交换、心跳和重连。会话总数上限 16，待拨号队列上限 64。运行 `node p2p-key` 可生成符合 Go 18 位工作量条件的 P-256 路由公钥，使用 `--p2p-key HEX` 在重启后复用。同支持新版握手的对端交换 `updatekadid`，校验公钥与 nonce，再通过 `findnode/findnodeack` 查询邻居。应答按目标 ID 的 XOR 距离，从已连接节点中选择最多三个地址。 |
-| 区块与 VBFT | 通过 `getheaders` 定位连续区块，通过 `getdata` 按哈希下载。按已提交父块的委员会检查记账人、证书和 VRF，换届与区块原子提交。下一高度的 VBFT commit 消息须通过外层身份签名、提交者及所附背书签名验证，随后可触发下载。该消息本身不能推进账本。本地提交票重放使用独立防双签日志；在线提案、背书、提交及视图切换仍待实现。 |
+| 区块与 VBFT | 通过 `getheaders` 定位连续区块，通过 `getdata` 按哈希下载。按已提交父块的委员会检查记账人、证书和 VRF，换届与区块原子提交。下一高度的 VBFT commit 消息须通过外层身份签名、提交者及所附背书签名验证，随后可触发下载。该消息本身不能推进账本。本地委员会可在线完成空交易块的提案、背书和提交，并在首选提案者超时后启用后备节点。公网验证人模式仍待实现。 |
 | 状态承诺 | 状态树启用后要求收到非零 StateMerkleRoot，并比较内置检查点。若附跨链消息，核对父高度、版本和记账人签名。普通高度的执行根、跨链状态根仍需 VM 执行重算。当前只向其他节点供应状态树启用前的区块；启用后的区块请求返回 `notfound`。 |
 | 交易池 | CLI、REST、WS、Ontology RPC、Ethereum RPC 与 TCP 共用入池逻辑。Gas 价格门槛采用 Go 默认 500，普通交易 Gas 下限 20,000，部署下限 20,000,000，EIP-155 上限 15,000,000。同付款人、同 nonce 的新价格须严格大于旧价格乘 101 再整除 100。区块确认时，在同一 redb 事务中移除已消费 nonce 及以下的待处理交易。尚未按普通区块执行后的余额、链上 nonce 或治理 gasPrice 做完整有状态准入。 |
 | 账本升级 | schema 5 为待处理 EIP-155 增加付款人和 nonce 联合索引。旧池按原入池顺序重建索引，按替换规则保留交易，同步更新字节计数。升级及入池替换都使用单一持久事务，`node check` 校验索引和池内容。 |

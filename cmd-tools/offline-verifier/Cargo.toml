@@ -10,6 +10,8 @@ sha2 = "0.10"
 semver = "1"
 getrandom = "0.3"
 zeroize = "1"
+rfc6979 = "0.4"
+serde = { version = "1", features = ["derive"] }
 ripemd = "0.1"
 hex = "0.4"
 k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
