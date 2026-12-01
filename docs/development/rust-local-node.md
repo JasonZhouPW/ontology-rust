@@ -2,6 +2,40 @@
 
 Rust 节点默认使用 Ontology 主网，启动时可用 `--network polaris` 选择测试网。两网均内置创世块，也支持指定可信锚点，支持 Ontology TCP 节点发现、回环 HTTP 同步、VBFT 跟随验证、持久化交易池和 WASM 合约预执行。区块导入、网络同步和交易入池复用 Rust 解码及验签代码，运行时无需 Go 进程。通过 `node` 子命令操作。[命令入口](../../cmd-tools/offline-verifier/src/node/mod.rs)
 
+## 本地固定权益委员会换届（2026-12-01）
+
+本地创世支持可选参数 `--governance POOL.json`。首届委员会来自命令行的 K 个公钥，按顺序分配索引 0 至 K−1。创世文件同时绑定候选人的索引、压缩 P-256 公钥和固定权益。五个进程可以从同一创世启动，候补节点先跟随，在新委员会生效后自动参与投票。候选池计入创世哈希，节点还为该模式派生独立的账本标识，防止旧程序用不同的换届规则写入同一个库。[创世与在线共识](../../cmd-tools/offline-verifier/src/node/vbft/live.rs)
+
+```bash
+# 在 cmd-tools/offline-verifier 中运行，生成 5 对本地测试密钥和创世块。
+B=./target/release/ont-offline-verify
+work=$(mktemp -d)
+pubs=()
+for i in 0 1 2 3 4; do
+  pubs+=("$("$B" node vbft-local-keygen "$work/$i.key")")
+done
+python3 - "${pubs[@]}" > "$work/pool.json" <<'PYTHON'
+import json, sys
+stakes = [40, 30, 30, 0, 50]
+print(json.dumps({"l": 16, "candidates": [
+    {"index": i, "id": key, "stake": stakes[i]} for i, key in enumerate(sys.argv[1:])
+]}))
+PYTHON
+"$B" node vbft-local-genesis 1700000000 3 --governance "$work/pool.json" "${pubs[@]:0:4}" > "$work/genesis.bin"
+```
+
+每个公钥和索引只能出现一次。K 取 4 至 128，候选数最多 256，`l` 是 K 的整数倍，范围为 2K 至 4096。权益使用无符号 64 位整数，创世校验会拒绝前 K 名权益之和溢出的配置。首届治理视图为 1，初始洗牌种子为全零；后续使用上个换届高度的系统交易哈希。排序、相同权益的公钥比较、浮点向上取整以及席位表洗牌均按 Go 的计算顺序执行。本地创世的三个配置延时字段取零。[委员会计算](../../cmd-tools/offline-verifier/src/node/vbft/governance.rs)
+
+| 本机 ARM64 回环检查 | 观察结果 |
+|---|---|
+| 五个 Rust 进程从创世到高度 7 | 各高度块哈希一致。高度 3 由初始委员会签署，索引 4 从高度 4 起取代索引 3。高度 6 第二次换届使用高度 3 的交易哈希。 |
+| Go 独立计算 | 用同一组权益、治理视图及系统交易构造 Go 治理存储样本。逐块核对提案者、VRF、签名成员、交易根和累计区块根，换届块另核对完整配置、头部 JSON 字节和 `CreateGovernaceTransaction` 交易字节。 |
+| 重启与拒绝 | 新成员在首轮换届后被终止，复用原账本和签名日志后重新追上。独立导入库拒绝旧委员会签署的错误 view，以及使用退出成员签名的后继块。两次拒绝均保留原链尖，随后能导入正确区块；五个节点库和导入库均通过 `node check`。 |
+
+复现整组测试可在 Go 源码树的 `cmd-tools/offline-verifier` 下运行 `cargo build --release --locked` 和 `python3 -B build_native_reference.py /tmp/ont-go-ref --test-vbft`。多进程测试使用临时账本和回环端口。[Go 对照与恢复测试](../../cmd-tools/offline-verifier/reference/testdata/vbft_live_test.go)
+
+这项实现覆盖固定权益下的定期换届、系统交易及证书交接。链上质押、撤资、惩罚、奖励、配置提议和非定期换届仍需要治理合约执行；节点的 `executed_height` 保持为空。主网和 Polaris 仍使用各自的历史验证规则，本次未进行公网同步或共识签名。
+
 ## 四节点本地 VBFT 出块（2026-12-01）
 
 显式选择 `--network local:GENESIS.bin` 并给 `node serve` 加上 `--vbft-validator JOURNAL`，节点会通过回环 TCP 提案、背书和广播提交票。四节点委员会需要同一个块哈希上的三个不同成员签名，并收到至少一张提交票，才会封存区块。封存后走相同的账本导入路径，校验父块、区块根、证书与 VRF，并原子写入 redb。普通主网和 Polaris 服务仍按跟随节点运行。[在线共识实现](../../cmd-tools/offline-verifier/src/node/vbft/live.rs)
@@ -9,7 +43,7 @@ Rust 节点默认使用 Ontology 主网，启动时可用 `--network polaris` �
 - **提案**。接收节点用本地父块和 Merkle 索引重建空交易块，校验普通块和空块两个哈希、提案者的两个签名、P2P 信封及 VRF。接收时间戳须晚于父块且最多领先本机时间十分钟。Rust 本地提案者使用父块时间加一秒，并使用带独立域标识的确定性 VRF 随机数，因此重启能重新生成原提案。
 - **投票和恢复**。签名前按网络、公钥、高度和块决定检查同一个持久化日志，覆盖提案、背书和提交。重启后只可继续为该高度已锁定的块签名。重复消息和重复签名人不会增加法定人数。各会话共用容量 128 的输入队列，单条本地共识消息上限 16 KiB。节点周期性重广播已验证消息，保留上一轮消息至多十秒。
 - **提案者超时**。本地轮次运行一秒后启用第一候选人，随后每五秒再启用一位后备候选人。首选节点离线时，后备节点可以完成出块。这套本地定时策略尚未覆盖 Go 的全部超时事件；若网络分区使成员已锁定不同提案，恢复连接后仍可能缺少足够签名。
-- **执行范围**。该路径主动签署普通空交易块。本地网络使用独立创世文件、账本标识和 TCP 消息 magic。当达到 `MaxBlockChangeView` 时，节点在日志中报告等待治理执行，停止主动签名。含用户交易的提案、治理换届提案、独立空块回退票，以及状态根提交仍待接入。未知的执行状态不会被用于主动出块。
+- **执行范围**。该路径主动签署普通空交易块。本地网络使用独立创世文件、账本标识和 TCP 消息 magic。未配置候选池的创世达到 `MaxBlockChangeView` 时，节点会报告等待治理执行并暂停签名。带候选池的创世按上节继续换届。含用户交易的提案、独立空块回退票和状态根提交仍待接入。未知的执行状态不会被用于主动出块。
 
 ### 本机复现
 

@@ -3,6 +3,7 @@ package vbft
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -23,12 +24,18 @@ import (
 	"github.com/ontio/ontology/common/config"
 	vconfig "github.com/ontio/ontology/consensus/vbft/config"
 	"github.com/ontio/ontology/core/signature"
+	"github.com/ontio/ontology/core/states"
+	scommon "github.com/ontio/ontology/core/store/common"
+	"github.com/ontio/ontology/core/store/overlaydb"
 	"github.com/ontio/ontology/core/types"
+	"github.com/ontio/ontology/core/utils"
 	"github.com/ontio/ontology/merkle"
 	pc "github.com/ontio/ontology/p2pserver/common"
 	"github.com/ontio/ontology/p2pserver/handshake"
 	mt "github.com/ontio/ontology/p2pserver/message/types"
 	"github.com/ontio/ontology/p2pserver/peer"
+	gov "github.com/ontio/ontology/smartcontract/service/native/governance"
+	nutils "github.com/ontio/ontology/smartcontract/service/native/utils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -151,24 +158,6 @@ func TestRustVBFTLive(t *testing.T) {
 		observe()
 	}
 	start(primary, nodes[backup].p2p)
-	client := http.Client{Timeout: 2 * time.Second}
-	block := func(v *rustValidatorProcess, h int) *types.Block {
-		t.Helper()
-		resp, err := client.Get(fmt.Sprintf("%s/api/v1/block/details/height/%d?raw=1", v.http, h))
-		require.NoError(t, err)
-		defer resp.Body.Close()
-		var reply struct {
-			Error  int
-			Result string
-		}
-		require.NoError(t, json.NewDecoder(resp.Body).Decode(&reply))
-		require.Zero(t, reply.Error)
-		raw, err := hex.DecodeString(reply.Result)
-		require.NoError(t, err)
-		b, err := types.BlockFromRawBytes(raw)
-		require.NoError(t, err)
-		return b
-	}
 	require.Eventually(t, func() bool {
 		for _, v := range nodes {
 			out, err := r.cmd(nil, "tip", v.db).Output()
@@ -182,10 +171,10 @@ func TestRustVBFTLive(t *testing.T) {
 	tree.AppendHash(genesis.Header.TransactionsRoot)
 	prev, prevInfo := genesis, info
 	for h := 1; h <= 3; h++ {
-		b := block(nodes[0], h)
+		b := localBlock(t, nodes[0], h)
 		d := b.Hash()
 		for _, v := range nodes[1:] {
-			require.Equal(t, d, block(v, h).Hash())
+			require.Equal(t, d, localBlock(t, v, h).Hash())
 		}
 		require.Equal(t, prev.Hash(), b.Header.PrevBlockHash)
 		require.Empty(t, b.Transactions)
@@ -329,4 +318,198 @@ func TestRustVBFTGoProposer(t *testing.T) {
 	require.Contains(t, string(out), "quorum")
 	require.Equal(t, "1 "+digest.ToHexString(), strings.TrimSpace(string(r.run(t, nil, "tip", node.db))))
 
+}
+
+func localBlock(t *testing.T, v *rustValidatorProcess, h int) *types.Block {
+	client := http.Client{Timeout: 2 * time.Second}
+	t.Helper()
+	resp, err := client.Get(fmt.Sprintf("%s/api/v1/block/details/height/%d?raw=1", v.http, h))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	var reply struct {
+		Error  int
+		Result string
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&reply))
+	require.Zero(t, reply.Error)
+	raw, err := hex.DecodeString(reply.Result)
+	require.NoError(t, err)
+	b, err := types.BlockFromRawBytes(raw)
+	require.NoError(t, err)
+	return b
+}
+
+// The private genesis fixes candidate stakes. Go computes each new view independently.
+func TestRustVBFTGovernanceRotation(t *testing.T) {
+	root, dir := os.Getenv("ONT_GENESIS_TEST_ROOT"), t.TempDir()
+	genesisFile, poolFile := filepath.Join(dir, "genesis"), filepath.Join(dir, "pool.json")
+	r := rustHarness{root, "local:" + genesisFile}
+	const interval = 3
+	var accounts []*account.Account
+	var nodes []*rustValidatorProcess
+	var keys []string
+	peers := &gov.PeerPoolMap{PeerPoolMap: map[string]*gov.PeerPoolItem{}}
+	var candidates []map[string]interface{}
+	// Tied active stakes exercise Go's public-key tie-break. Candidate 4 displaces 3.
+	for i, stake := range []uint64{40, 30, 30, 0, 50} {
+		a := account.NewAccount("")
+		accounts = append(accounts, a)
+		id := hex.EncodeToString(keypair.SerializePublicKey(a.PublicKey))
+		keys = append(keys, id)
+		candidates = append(candidates, map[string]interface{}{"index": i, "id": id, "stake": stake})
+		peers.PeerPoolMap[id] = &gov.PeerPoolItem{Index: uint32(i), PeerPubkey: id, InitPos: stake / 2, TotalPos: stake - stake/2}
+		node := &rustValidatorProcess{db: filepath.Join(dir, fmt.Sprintf("ledger%d", i))}
+		nodes = append(nodes, node)
+		t.Cleanup(node.stop)
+	}
+	bootstrap, err := json.Marshal(map[string]interface{}{"l": 16, "candidates": candidates})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(poolFile, bootstrap, 0600))
+	raw := rustHarness{root, "mainnet"}.run(t, nil, append([]string{"vbft-local-genesis", "1700000000", "3", "--governance", poolFile}, keys[:4]...)...)
+	require.NoError(t, os.WriteFile(genesisFile, raw, 0600))
+	prev, info := readVBFT(t, genesisFile)
+	cfg := info.NewChainConfig
+	var seeds []string
+	for i, node := range nodes {
+		r.run(t, nil, "init", node.db)
+		r.run(t, nil, "vbft-journal-init", node.db+".votes", keys[i])
+		node.start(t, r, accounts[i], seeds...)
+		seeds = append(seeds, node.p2p)
+	}
+	waitHeight := func(nodes []*rustValidatorProcess, height int) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			for _, v := range nodes {
+				b, e := r.cmd(nil, "tip", v.db).Output()
+				var h int
+				if e != nil {
+					return false
+				}
+				if _, e = fmt.Sscan(string(b), &h); e != nil || h < height {
+					return false
+				}
+			}
+			return true
+		}, 60*time.Second, 300*time.Millisecond)
+	}
+	waitHeight(nodes, 4)
+	// Restart the newly admitted validator with the same database and vote journal.
+	nodes[4].stop()
+	nodes[4].start(t, r, accounts[4], seeds[:4]...)
+	waitHeight(nodes, 7)
+	tree := merkle.NewTree(0, nil, nil)
+	tree.AppendHash(prev.Header.TransactionsRoot)
+	mem := overlaydb.NewMemDB(0, 0)
+	put := func(key, value []byte) {
+		raw := append([]byte{byte(scommon.ST_STORAGE)}, nutils.GovernanceContractAddress[:]...)
+		mem.Put(append(raw, key...), states.GenRawStorageItem(value))
+	}
+	put([]byte(gov.PRE_CONFIG), common.SerializeToBytes(&gov.PreConfig{Configuration: &gov.Configuration{}}))
+	put([]byte(gov.VBFT_CONFIG), common.SerializeToBytes(&gov.Configuration{N: 5, K: 4, C: 1, L: 16, MaxBlockChangeView: interval}))
+	var seed common.Uint256
+	var last uint32
+	audit := filepath.Join(dir, "audit")
+	r.run(t, nil, "init", audit)
+	blockPath := filepath.Join(dir, "import.bin")
+	for h := uint32(1); h <= 7; h++ {
+		b := localBlock(t, nodes[0], int(h))
+		digest := b.Hash()
+		for _, node := range nodes[1:] {
+			require.Equal(t, digest, localBlock(t, node, int(h)).Hash())
+		}
+		require.Equal(t, prev.Hash(), b.Header.PrevBlockHash)
+		var current vconfig.VbftBlockInfo
+		require.NoError(t, json.Unmarshal(b.Header.ConsensusPayload, &current))
+		require.Equal(t, last, current.LastConfigBlockNum)
+		props, _, _ := buildPeerRoles(h, info.Proposer, info.VrfValue, cfg)
+		require.Contains(t, props, current.Proposer)
+		allowed := map[string]bool{}
+		for _, p := range cfg.Peers {
+			allowed[p.ID] = true
+		}
+		require.NoError(t, verifyVrf(accounts[current.Proposer].PublicKey, h, info.VrfValue, current.VrfValue, current.VrfProof))
+		for i, pk := range b.Header.Bookkeepers {
+			id := hex.EncodeToString(keypair.SerializePublicKey(pk))
+			require.True(t, allowed[id])
+			delete(allowed, id)
+			require.NoError(t, signature.Verify(pk, digest[:], b.Header.SigData[i]))
+		}
+		require.GreaterOrEqual(t, len(b.Header.Bookkeepers), 3)
+		var leaf common.Uint256
+		if h%interval == 0 {
+			var view bytes.Buffer
+			gv := gov.GovernanceView{View: cfg.View, Height: last, TxHash: seed}
+			require.NoError(t, gv.Serialize(&view))
+			put([]byte(gov.GOVERNANCE_VIEW), view.Bytes())
+			for _, p := range peers.PeerPoolMap {
+				p.Status = gov.CandidateStatus
+			}
+			for _, p := range cfg.Peers {
+				peers.PeerPoolMap[p.ID].Status = gov.ConsensusStatus
+			}
+			sink := common.NewZeroCopySink(nil)
+			require.NoError(t, peers.Serialization(sink))
+			put(append([]byte(gov.PEER_POOL), gov.GetUint32Bytes(gv.View)...), sink.Bytes())
+			next, e := getChainConfig(mem, h, true)
+			require.NoError(t, e)
+			require.Equal(t, next, current.NewChainConfig)
+			require.Equal(t, uint32(4), next.Peers[0].Index)
+			tx := utils.CreateGovernaceTransaction(h)
+			require.Len(t, b.Transactions, 1)
+			require.Equal(t, tx.ToArray(), b.Transactions[0].ToArray())
+			leaf = tx.Hash()
+			cfg, last, seed = next, h, leaf
+		} else {
+			require.Nil(t, current.NewChainConfig)
+			require.Empty(t, b.Transactions)
+		}
+		encoded, e := json.Marshal(current)
+		require.NoError(t, e)
+		require.Equal(t, encoded, b.Header.ConsensusPayload)
+		require.Equal(t, leaf, b.Header.TransactionsRoot)
+		tree.AppendHash(leaf)
+		require.Equal(t, tree.Root(), b.Header.BlockRoot)
+		if h == 3 || h == 4 {
+			// Decode a fresh header to avoid Go's memoized block hash.
+			bad, e := types.BlockFromRawBytes(common.SerializeToBytes(b))
+			require.NoError(t, e)
+			voters := []int{0, 1, 2}
+			if h == 3 {
+				var wrong vconfig.VbftBlockInfo
+				require.NoError(t, json.Unmarshal(encoded, &wrong))
+				wrong.NewChainConfig.View++
+				bad.Header.ConsensusPayload, e = json.Marshal(wrong)
+				require.NoError(t, e)
+			} else {
+				voters = []int{0, 1, 3}
+			} // retired signer
+			bad.Header.Bookkeepers = nil
+			bad.Header.SigData = nil
+			hash := hashData(bad.Header.ToArrayUnsigned())
+			for _, i := range voters {
+				sig, e := signature.Sign(accounts[i], hash[:])
+				require.NoError(t, e)
+				bad.Header.Bookkeepers = append(bad.Header.Bookkeepers, accounts[i].PublicKey)
+				bad.Header.SigData = append(bad.Header.SigData, sig)
+			}
+			require.NoError(t, os.WriteFile(blockPath, common.SerializeToBytes(bad), 0600))
+			out, e := r.cmd(nil, "import", audit, blockPath).CombinedOutput()
+			require.Error(t, e)
+			if h == 3 {
+				require.Contains(t, string(out), "local governance transition")
+			} else {
+				require.Contains(t, string(out), "VBFT signer")
+			}
+			require.Equal(t, fmt.Sprintf("%d %s", h-1, prev.Hash().ToHexString()), strings.TrimSpace(string(r.run(t, nil, "tip", audit))))
+		}
+		require.NoError(t, os.WriteFile(blockPath, common.SerializeToBytes(b), 0600))
+		r.run(t, nil, "import", audit, blockPath)
+		prev, info = b, &current
+	}
+	for _, node := range nodes {
+		node.stop()
+		r.run(t, nil, "check", node.db)
+	}
+	r.run(t, nil, "check", audit)
+	t.Log("five validators agreed through height 7, Go matched both rotations, newcomer restarted, invalid config and retired signer rejected")
 }

@@ -29,7 +29,7 @@ const USAGE: &str = "Usage: ont-offline-verify [--network mainnet|polaris|local:
   tip DB
   sync DB LOOPBACK_PEER:PORT
   vbft-local-keygen NEW_PRIVATE_KEY.raw
-  vbft-local-genesis TIMESTAMP ROTATION_INTERVAL PUBLIC_KEY_HEX ...  (binary genesis on stdout)
+  vbft-local-genesis TIMESTAMP ROTATION_INTERVAL [--governance POOL.json] PUBLIC_KEY_HEX ...  (binary genesis on stdout)
   vbft-round DB
   vbft-journal-init JOURNAL COMPRESSED_PUBLIC_KEY_HEX
   vbft-commit-replay DB JOURNAL HEIGHT  (32 raw signing key bytes on stdin)
@@ -69,10 +69,24 @@ pub fn run(args: &[OsString]) -> NodeResult<()> {
         ["vbft-local-keygen", path] => println!("{}", vbft::signer::local_keygen(Path::new(path))?),
         ["vbft-local-genesis", time, interval, keys @ ..] => {
             use std::io::Write;
+            let (pool, keys) = match keys {
+                ["--governance", file, rest @ ..] => {
+                    let file = File::open(file)?;
+                    if file.metadata()?.len() > 64 * 1024 {
+                        return Err("oversize governance pool".into());
+                    }
+                    (
+                        Some(serde_json::from_reader(file.take(64 * 1024 + 1))?),
+                        rest,
+                    )
+                }
+                _ => (None, keys),
+            };
             std::io::stdout().lock().write_all(&vbft::live::genesis(
                 time.parse()?,
                 interval.parse()?,
                 keys,
+                pool,
             )?)?;
         }
         ["forks", h, t] => println!("{}", crate::network().rules(h.parse()?, t.parse()?)),
