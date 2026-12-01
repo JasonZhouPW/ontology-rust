@@ -23,8 +23,17 @@ pub(super) fn verify_block_root(
     if block.height == 0 {
         return Ok(());
     }
-    let mut start = block.height;
-    let mut root = block.root;
+    if candidate_root(nodes, block.height, block.root)? != block.block_root {
+        return Err(format!("block root mismatch at height {}", block.height).into());
+    }
+    Ok(())
+}
+
+pub(super) fn candidate_root(
+    nodes: &impl ReadableTable<(u32, u32), &'static [u8; 32]>,
+    mut start: u32,
+    mut root: Hash,
+) -> NodeResult<Hash> {
     while start != 0 {
         let level = start.trailing_zeros();
         start &= start - 1;
@@ -33,10 +42,7 @@ pub(super) fn verify_block_root(
             .ok_or("missing block-root prefix")?;
         root = join(left.value(), &root);
     }
-    if root != block.block_root {
-        return Err(format!("block root mismatch at height {}", block.height).into());
-    }
-    Ok(())
+    Ok(root)
 }
 pub(super) fn append(w: &WriteTransaction, height: u32, mut root: Hash) -> NodeResult<()> {
     let mut nodes = w.open_table(NODES)?;

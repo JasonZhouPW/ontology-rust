@@ -387,7 +387,10 @@ impl Store {
         let (_, cfg) = active(&read, "active")?.ok_or("missing committee")?;
         Ok(vbft::commit_hint(payload, next, &cfg)?.map(|hash| (next, hash)))
     }
-    fn round_after(read: &ReadTransaction, parent_height: u32) -> NodeResult<vbft::round::Round> {
+    fn parent_config(
+        read: &ReadTransaction,
+        parent_height: u32,
+    ) -> NodeResult<(serde_json::Value, serde_json::Value)> {
         let (initial_height, initial) =
             active(read, "initial")?.ok_or("ledger needs an authenticated VBFT anchor")?;
         let blocks = read.open_table(BLOCKS)?;
@@ -414,10 +417,43 @@ impl Store {
                 payload(block.value())?["new_chain_config"].take()
             }
         };
+        Ok((previous, cfg))
+    }
+    fn round_after(read: &ReadTransaction, parent_height: u32) -> NodeResult<vbft::round::Round> {
+        let (previous, cfg) = Self::parent_config(read, parent_height)?;
         vbft::round::Round::from_parent(
             parent_height.checked_add(1).ok_or("height overflow")?,
             &previous,
             &cfg,
+        )
+    }
+    pub(super) fn live_context(&self) -> NodeResult<vbft::live::Context> {
+        let r = self.0.begin_read()?;
+        if !r.open_table(INDEX)?.is_empty()?
+            || r.open_table(HASHES)?.first()?.is_none_or(|(height, id)| {
+                height.value() != 0 || display(*id.value()) != crate::network().genesis_hash
+            })
+        {
+            return Err(
+                "local validator requires an empty transaction history from the configured genesis"
+                    .into(),
+            );
+        }
+        let (tip, parent) = head(&r)?;
+        let height = tip.checked_add(1).ok_or("height overflow")?;
+        let blocks = r.open_table(BLOCKS)?;
+        let raw = blocks.get(tip)?.ok_or("missing parent")?;
+        let h = crate::read_header(&mut crate::Reader { rest: raw.value() })?;
+        let (cfg_height, cfg) = active(&r, "active")?.ok_or("missing committee")?;
+        let root = proofs::candidate_root(&r.open_table(proofs::NODES)?, height, [0; 32])?;
+        vbft::live::Context::new(
+            height,
+            parent,
+            h.timestamp,
+            h.payload,
+            cfg_height,
+            &cfg,
+            root,
         )
     }
     pub fn next_round(&self) -> NodeResult<serde_json::Value> {
@@ -454,11 +490,28 @@ impl Store {
             let (tip, hash) = head(&r)?;
             let blocks = r.open_table(BLOCKS)?;
             if block.height <= tip {
-                return if blocks.get(block.height)?.is_some_and(|b| b.value() == raw) {
-                    Ok(())
-                } else {
-                    Err("conflicting or missing block at stored height".into())
-                };
+                let stored = blocks
+                    .get(block.height)?
+                    .ok_or("missing block at stored height")?;
+                if stored.value() == raw {
+                    return Ok(());
+                }
+                // Honest peers can seal the same header with different quorums.
+                // Keep the original certificate and require identical transaction bytes.
+                if block.height == 0
+                    || r.open_table(HASHES)?
+                        .get(block.height)?
+                        .is_none_or(|h| h.value() != &block.hash)
+                {
+                    return Err("conflicting block at stored height".into());
+                }
+                let (old, old_count) = super::projection::block_transactions(stored.value())?;
+                let (new, new_count) = super::projection::block_transactions(&raw)?;
+                if old_count != new_count || old.rest != new.rest {
+                    return Err("conflicting stored transaction body".into());
+                }
+                let (_, cfg) = Self::parent_config(&r, block.height - 1)?;
+                return vbft::check_certificate(&cfg, &raw);
             }
             if tip.checked_add(1) != Some(block.height) {
                 return Err("nonconsecutive block height".into());

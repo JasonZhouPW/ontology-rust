@@ -107,15 +107,58 @@ pub const POLARIS: Network = Network {
     prague: 2_230_000,
 };
 
-static SELECTED: OnceLock<&'static Network> = OnceLock::new();
+// The local operator supplies a committee genesis. Its hash separates local databases
+// and journals, and its wire magic cannot match the two public networks.
+fn local_genesis(path: &str) -> crate::Result<Network> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| "cannot open local genesis")?
+        .take(1_048_577)
+        .read_to_end(&mut raw)
+        .map_err(|_| "cannot read local genesis")?;
+    if raw.len() > 1_048_576 {
+        return Err("oversize local genesis");
+    }
+    let mut reader = crate::Reader { rest: &raw };
+    let header = crate::read_header(&mut reader)?;
+    if header.height != 0
+        || header.parent != [0; 32]
+        || header.root != [0; 32]
+        || reader.rest != [0; 6]
+    {
+        return Err("local genesis requires an unsigned empty height-zero block");
+    }
+    let digest = header.hash;
+    let id = u64::from_le_bytes(digest[..8].try_into().unwrap()) | (1 << 63);
+    static LOCAL: OnceLock<(Vec<u8>, String)> = OnceLock::new();
+    LOCAL
+        .set((raw, crate::display(digest)))
+        .map_err(|_| "network already selected")?;
+    let (genesis, genesis_hash) = LOCAL.get().ok_or("missing local genesis")?;
+    Ok(Network {
+        name: "local",
+        id,
+        chain_id: id,
+        genesis,
+        genesis_hash,
+        checkpoints: &[],
+        quorum: 0,
+        state_tree: u32::MAX,
+        ..MAINNET
+    })
+}
+
+static SELECTED: OnceLock<Network> = OnceLock::new();
 pub fn network() -> &'static Network {
-    SELECTED.get().copied().unwrap_or(&MAINNET)
+    SELECTED.get().unwrap_or(&MAINNET)
 }
 pub fn select(name: Option<&str>) -> crate::Result<()> {
     let network = match name {
-        Some("mainnet") => &MAINNET,
-        Some("polaris") => &POLARIS,
-        _ => return Err("expected --network mainnet or --network polaris"),
+        Some("mainnet") => MAINNET,
+        Some("polaris") => POLARIS,
+        Some(s) if s.starts_with("local:") => local_genesis(&s[6..])?,
+        _ => return Err("expected --network mainnet, polaris or local:GENESIS.bin"),
     };
     SELECTED
         .set(network)

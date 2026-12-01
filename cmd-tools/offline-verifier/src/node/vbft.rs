@@ -1,3 +1,4 @@
+pub(super) mod live;
 pub(super) mod round;
 pub(super) mod signer;
 // Mainnet header certificate policy, selected by the height being verified.
@@ -96,6 +97,11 @@ impl Committee {
         }
         Ok(())
     }
+}
+pub(super) fn check_certificate(config: &Value, raw: &[u8]) -> NodeResult<()> {
+    let mut r = Reader { rest: raw };
+    let h = read_header(&mut r)?;
+    Committee::parse(config)?.certificate(&mut r, h.height)
 }
 pub(super) fn check_peer_certificate(config: &str, raw: &[u8]) -> NodeResult<()> {
     let mut r = Reader { rest: raw };

@@ -244,7 +244,7 @@ pub fn serve(
     let peers = Arc::new(Mutex::new(seeds.clone()));
     let status = Arc::new(Mutex::new(super::p2p::Directory::default()));
     let wire_addr = transport
-        .map(|cfg| super::p2p::start(reader.clone(), cfg.bind, cfg.seeds, cfg.key, status.clone()))
+        .map(|cfg| super::p2p::start(reader.clone(), cfg, status.clone()))
         .transpose()?;
     let ws_addr = ws
         .map(|a| super::websocket::listen(reader.clone(), a, status.clone()))

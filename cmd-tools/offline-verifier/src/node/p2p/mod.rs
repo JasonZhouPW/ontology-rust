@@ -21,6 +21,7 @@ pub(super) struct Directory {
     peers: BTreeMap<u64, (SocketAddr, u32, dht::Id)>,
     candidates: VecDeque<SocketAddr>,
     slots: usize,
+    validator: Option<super::vbft::live::Handle>,
 }
 impl Directory {
     fn learn(&mut self, remote: IpAddr, own: SocketAddr, advertised: SocketAddr, a: SocketAddr) {
@@ -75,14 +76,23 @@ pub(super) struct Config {
     pub bind: SocketAddr,
     pub seeds: Vec<SocketAddr>,
     pub key: Option<Vec<u8>>,
+    pub journal: Option<std::path::PathBuf>,
 }
-pub(super) fn start(
-    store: Store,
-    bind: SocketAddr,
-    seeds: Vec<SocketAddr>,
-    key: Option<Vec<u8>>,
-    dir: Shared,
-) -> NodeResult<SocketAddr> {
+pub(super) fn start(store: Store, cfg: Config, dir: Shared) -> NodeResult<SocketAddr> {
+    let Config {
+        bind,
+        seeds,
+        key,
+        journal,
+    } = cfg;
+    if crate::network().name == "local"
+        && (!bind.ip().is_loopback() || seeds.iter().any(|s| !s.ip().is_loopback()))
+    {
+        return Err("local network requires loopback P2P".into());
+    }
+    if journal.is_some() && crate::network().name != "local" {
+        return Err("active validation requires an explicit local committee genesis".into());
+    }
     if store.committee_height()?.is_none() {
         return Err("P2P requires an authenticated VBFT anchor".into());
     }
@@ -99,6 +109,10 @@ pub(super) fn start(
         Some(k) => dht::Identity::from_key(&k)?,
         None => dht::Identity::legacy(RandomState::new().hash_one(own)),
     };
+    if let Some(path) = journal {
+        let key = super::vbft::signer::read_key(std::io::stdin().lock())?;
+        dir.lock().unwrap().validator = Some(super::vbft::live::start(store.clone(), path, key)?);
+    }
     let serve = store.clone();
     let incoming = dir.clone();
     thread::Builder::new()
@@ -315,6 +329,8 @@ fn session(
     let mut window = Instant::now();
     let mut messages = 0usize;
     let mut received_bytes = 0usize;
+    let validator = slot.0.lock().unwrap().validator.clone();
+    let mut last_consensus = None;
     let mut initial = true;
     loop {
         if deadline.is_some_and(|d| Instant::now() > d)
@@ -353,6 +369,14 @@ fn session(
                 body.extend(hash_id(&id)?);
                 send(&mut s, "inv", &body)?;
                 announced.insert(id);
+            }
+        }
+        if let Some(v) = &validator {
+            if last_consensus.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
+                for msg in v.outgoing().iter() {
+                    send(&mut s, "consensus", msg)?;
+                }
+                last_consensus = Some(Instant::now());
             }
         }
         s.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -417,6 +441,10 @@ fn session(
                 }
             }
             "consensus" => {
+                if let Some(v) = &validator {
+                    v.push(data);
+                    continue;
+                }
                 if wanted.is_empty() && locator.is_none() {
                     if let Some((height, id)) = store.peer_commit_hint(&data)? {
                         getdata(&mut s, 2, id)?;

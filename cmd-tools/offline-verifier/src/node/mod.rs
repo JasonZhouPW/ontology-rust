@@ -16,7 +16,7 @@ use std::{error::Error, ffi::OsString, fs::File, io::Read, net::SocketAddr, path
 use store::Store;
 
 type NodeResult<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-const USAGE: &str = "Usage: ont-offline-verify [--network mainnet|polaris] node COMMAND
+const USAGE: &str = "Usage: ont-offline-verify [--network mainnet|polaris|local:GENESIS.bin] node COMMAND
   forks HEIGHT TIMESTAMP
   native-methods HEIGHT [--preexec]
   native-replay REQUEST.json
@@ -28,6 +28,8 @@ const USAGE: &str = "Usage: ont-offline-verify [--network mainnet|polaris] node 
   hash DB HEIGHT
   tip DB
   sync DB LOOPBACK_PEER:PORT
+  vbft-local-keygen NEW_PRIVATE_KEY.raw
+  vbft-local-genesis TIMESTAMP ROTATION_INTERVAL PUBLIC_KEY_HEX ...  (binary genesis on stdout)
   vbft-round DB
   vbft-journal-init JOURNAL COMPRESSED_PUBLIC_KEY_HEX
   vbft-commit-replay DB JOURNAL HEIGHT  (32 raw signing key bytes on stdin)
@@ -38,7 +40,7 @@ const USAGE: &str = "Usage: ont-offline-verify [--network mainnet|polaris] node 
   preexec DB MODULE.wasm INPUT_HEX
   call DB DEPLOY_TX_HASH INPUT_HEX
   p2p-key
-  serve DB LOOPBACK_BIND:PORT [--ws LOOPBACK_BIND:PORT] [--eth LOOPBACK_BIND:PORT] [--p2p BIND:PORT] [--p2p-seed IP:PORT] [--p2p-key PUBLIC_KEY_HEX] [LOOPBACK_PEER:PORT ...]";
+  serve DB LOOPBACK_BIND:PORT [--ws LOOPBACK_BIND:PORT] [--eth LOOPBACK_BIND:PORT] [--p2p BIND:PORT] [--p2p-seed IP:PORT] [--p2p-key PUBLIC_KEY_HEX] [--vbft-validator JOURNAL] [LOOPBACK_PEER:PORT ...]";
 
 fn local(value: &str) -> NodeResult<SocketAddr> {
     let addr: SocketAddr = value.parse()?;
@@ -64,6 +66,15 @@ pub fn run(args: &[OsString]) -> NodeResult<()> {
         .collect::<Result<_, _>>()?;
     match args.as_slice() {
         ["help" | "--help"] => println!("{USAGE}"),
+        ["vbft-local-keygen", path] => println!("{}", vbft::signer::local_keygen(Path::new(path))?),
+        ["vbft-local-genesis", time, interval, keys @ ..] => {
+            use std::io::Write;
+            std::io::stdout().lock().write_all(&vbft::live::genesis(
+                time.parse()?,
+                interval.parse()?,
+                keys,
+            )?)?;
+        }
         ["forks", h, t] => println!("{}", crate::network().rules(h.parse()?, t.parse()?)),
         ["native-methods", h] => println!("{}", native::methods(h.parse()?, false)),
         ["native-methods", h, "--preexec"] => println!("{}", native::methods(h.parse()?, true)),
@@ -177,6 +188,7 @@ pub fn run(args: &[OsString]) -> NodeResult<()> {
             let (mut ws, mut eth) = (None, None);
             let mut seeds = Vec::new();
             let mut transport = None;
+            let mut journal = None;
             let mut wire_key = None;
             let mut wire_seeds = Vec::new();
             while let Some(arg) = args.next() {
@@ -186,6 +198,9 @@ pub fn run(args: &[OsString]) -> NodeResult<()> {
                     "--p2p" if transport.is_none() => {
                         transport = Some(args.next().ok_or(USAGE)?.parse()?)
                     }
+                    "--vbft-validator" if journal.is_none() => {
+                        journal = Some(std::path::PathBuf::from(args.next().ok_or(USAGE)?))
+                    }
                     "--p2p-key" if wire_key.is_none() => {
                         wire_key = Some(hex::decode(args.next().ok_or(USAGE)?)?)
                     }
@@ -193,7 +208,9 @@ pub fn run(args: &[OsString]) -> NodeResult<()> {
                     _ => seeds.push(local(arg)?),
                 }
             }
-            if (!wire_seeds.is_empty() || wire_key.is_some()) && transport.is_none() {
+            if (!wire_seeds.is_empty() || wire_key.is_some() || journal.is_some())
+                && transport.is_none()
+            {
                 return Err("P2P options require --p2p".into());
             }
             http::serve(
@@ -206,6 +223,7 @@ pub fn run(args: &[OsString]) -> NodeResult<()> {
                     bind: a,
                     seeds: wire_seeds,
                     key: wire_key,
+                    journal,
                 }),
             )?;
         }

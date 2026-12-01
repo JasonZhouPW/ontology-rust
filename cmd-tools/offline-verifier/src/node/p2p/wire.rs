@@ -5,7 +5,7 @@ fn magic() -> u32 {
     match crate::network().id {
         1 => 0x8c77ab60,
         2 => 0xdf29882d,
-        _ => unreachable!(),
+        id => 0x7000_0000 | ((id as u32) & 0x0fff_ffff),
     }
 }
 fn read_until(s: &mut TcpStream, mut b: &mut [u8], deadline: Instant) -> NodeResult<()> {

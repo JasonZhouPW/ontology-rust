@@ -85,22 +85,36 @@ impl Suite {
         s: Scalar,
         t: Scalar,
     ) -> NodeResult<bool> {
+        let h = self.hash_point(message, pk)?;
+        let g = Point::GENERATOR;
+        Ok(self.challenge(h, pk, gamma, g * t + pk * s, h * t + gamma * s)? == s)
+    }
+    fn hash_point(&self, message: &[u8], pk: Point) -> NodeResult<Point> {
         let mut seed = match self {
             Self::Ontology => pk.to_affine().to_encoded_point(false).as_bytes().to_vec(),
             Self::Genesis => Vec::new(),
         };
         seed.extend_from_slice(message);
-        let h = (0..100u32)
+        (0..100u32)
             .find_map(|counter| {
                 let digest = self.digest(counter, &seed);
                 let mut compressed = [2u8; 33];
                 compressed[1..].copy_from_slice(&digest);
                 point(&compressed).ok()
             })
-            .ok_or("VRF hash to curve failed")?;
+            .ok_or_else(|| "VRF hash to curve failed".into())
+    }
+    fn challenge(
+        &self,
+        h: Point,
+        pk: Point,
+        gamma: Point,
+        u: Point,
+        v: Point,
+    ) -> NodeResult<Scalar> {
         let g = Point::GENERATOR;
         let mut transcript = Vec::with_capacity(6 * 65);
-        for p in [g, h, pk, gamma, g * t + pk * s, h * t + gamma * s] {
+        for p in [g, h, pk, gamma, u, v] {
             let bytes = p.to_affine().to_encoded_point(false);
             if bytes.as_bytes().len() != 65 {
                 return Err("identity in VRF transcript".into());
@@ -112,10 +126,49 @@ impl Suite {
             if let Some(k) = Option::<Scalar>::from(Scalar::from_repr(digest.into())) {
                 let challenge = k + Scalar::ONE;
                 if challenge != Scalar::ZERO {
-                    return Ok(challenge == s);
+                    return Ok(challenge);
                 }
             }
         }
         Err("VRF challenge limit".into())
     }
+}
+
+// Domain separation keeps the deterministic VRF nonce independent of ECDSA.
+// Rebuilding the same local proposal after a crash must reproduce the proof.
+pub(super) fn prove(
+    key: &p256::ecdsa::SigningKey,
+    height: u32,
+    parent_vrf: &str,
+) -> NodeResult<(Vec<u8>, Vec<u8>)> {
+    use p256::elliptic_curve::{Curve, FieldBytesEncoding};
+    use zeroize::Zeroizing;
+    let msg = serde_json::to_vec(&serde_json::json!({"block_num":height,"prev_vrf":parent_vrf}))?;
+    let pk = Point::from(*key.verifying_key().as_affine());
+    let suite = Suite::Ontology;
+    let h = suite.hash_point(&msg, pk)?;
+    let secret = key.as_nonzero_scalar().as_ref();
+    let gamma = h * secret;
+    let secret_bytes = Zeroizing::new(key.to_bytes());
+    let nonce_bytes = Zeroizing::new(rfc6979::generate_k::<Sha256, _>(
+        &secret_bytes,
+        &FieldBytesEncoding::<p256::NistP256>::encode_field_bytes(&p256::NistP256::ORDER),
+        &Sha256::digest(&msg),
+        b"Ontology Rust local VBFT VRF v1",
+    ));
+    let nonce = Zeroizing::new(
+        Option::<Scalar>::from(Scalar::from_repr(*nonce_bytes)).ok_or("invalid VRF nonce")?,
+    );
+    let c = suite.challenge(h, pk, gamma, Point::GENERATOR * *nonce, h * *nonce)?;
+    let response = *nonce - c * secret;
+    let mut proof = c.to_bytes().to_vec();
+    proof.extend(response.to_bytes());
+    Ok((
+        gamma
+            .to_affine()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec(),
+        proof,
+    ))
 }
