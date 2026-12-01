@@ -290,6 +290,17 @@ mod tests {
             *bad.pointer_mut(path).unwrap() = value;
             assert!(Pool::from_genesis(&bad).is_err(), "{path}");
         }
+        // Include a fifth candidate so rejection cannot be caused by removing a genesis voter.
+        let mut alias_pool = info.clone();
+        let alias = format!("{}00", peers[0]["id"].as_str().unwrap());
+        alias_pool["local_governance"]["candidates"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"index":4, "id":alias, "stake":0}));
+        assert!(Pool::from_genesis(&alias_pool).is_err());
+        let mut alias_committee = cfg.clone();
+        alias_committee["peers"][1]["id"] = json!(alias);
+        assert!(Committee::parse(&alias_committee).is_err());
         info["local_governance"]["candidates"][0]["stake"] = json!(u64::MAX);
         assert!(Pool::from_genesis(&info).is_ok());
         info["local_governance"]["candidates"][1]["stake"] = json!(1);

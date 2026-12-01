@@ -33,11 +33,62 @@ pub(crate) struct State {
     pub peers: BTreeMap<String, Peer>,
 }
 
+const MAX_ENTRIES: usize = 1024;
+// Covers the Go builder's maximum array of compressed key strings and u32 amounts.
+pub(in crate::node) const MAX_STAKE_TX: usize = 80 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Authorize,
+    Revoke,
+    Withdraw,
+}
+
 pub(crate) struct Call {
     owner: Address,
-    peer: String,
-    amount: u32,
-    deposit: bool,
+    entries: Vec<(String, u32)>,
+    method: Method,
+}
+
+enum Literal<'a> {
+    Small(u8),
+    Bytes(&'a [u8]),
+}
+
+impl Literal<'_> {
+    fn integer(&self) -> NodeResult<u32> {
+        match self {
+            Self::Small(n) => Ok(u32::from(*n)),
+            Self::Bytes(bytes) => Ok(u32::try_from(super::unsigned(bytes)?)?),
+        }
+    }
+}
+
+// The builder pushes elements in reverse order, then the count and PACK.
+fn packed<T>(r: &mut Reader, decode: impl Fn(Literal<'_>) -> NodeResult<T>) -> NodeResult<Vec<T>> {
+    let mut elements = Vec::new();
+    loop {
+        let literal = match r.rest.first() {
+            Some(0) => {
+                r.byte()?;
+                Literal::Small(0)
+            }
+            Some(0x51..=0x60) => Literal::Small(r.byte()? - 0x50),
+            _ => Literal::Bytes(crate::witness::push(r)?),
+        };
+        if r.rest.first() == Some(&0xc1) {
+            r.byte()?;
+            if usize::try_from(literal.integer()?)? != elements.len() {
+                return Err("governance PACK count mismatch".into());
+            }
+            elements.reverse();
+            return Ok(elements);
+        }
+        if elements.len() == MAX_ENTRIES {
+            return Err("too many governance entries".into());
+        }
+        elements.push(decode(literal)?);
+    }
 }
 
 fn expect(r: &mut Reader, bytes: &[u8]) -> NodeResult<()> {
@@ -48,7 +99,7 @@ fn expect(r: &mut Reader, bytes: &[u8]) -> NodeResult<()> {
 }
 
 impl Call {
-    // Match the Go SDK's literal struct with two one-element PACK arrays.
+    // Match the Go SDK's literal struct containing two PACK arrays.
     // Every instruction and the end of the script must match before dispatch.
     pub fn decode(raw: &[u8], h: u32) -> NodeResult<Self> {
         let mut input = Reader { rest: raw };
@@ -61,7 +112,7 @@ impl Call {
             || tx.witnesses != 1
             || tx.gas_price != 0
             || tx.gas_limit < 20_000
-            || raw.len() > 4096
+            || raw.len() > MAX_STAKE_TX
         {
             return Err("unsupported private stake transaction".into());
         }
@@ -75,32 +126,34 @@ impl Call {
             return Err("stake owner differs from verified payer".into());
         }
         expect(&mut r, &append)?;
-        let peer = std::str::from_utf8(crate::witness::push(&mut r)?)?.to_owned();
-        expect(&mut r, &[0x51, 0xc1])?;
+        let peers = packed(&mut r, |v| match v {
+            Literal::Bytes(bytes) => Ok(std::str::from_utf8(bytes)?.to_owned()),
+            _ => Err("expected governance public key string".into()),
+        })?;
         expect(&mut r, &append)?;
-        let amount = match r.rest.first() {
-            Some(0x51..=0x60) => u32::from(r.byte()? - 0x50),
-            _ => u32::try_from(super::unsigned(crate::witness::push(&mut r)?)?)?,
-        };
-        expect(&mut r, &[0x51, 0xc1])?;
+        let amounts = packed(&mut r, |v| v.integer())?;
+        if peers.len() != amounts.len() {
+            return Err("governance array length mismatch".into());
+        }
         expect(&mut r, &append)?;
         expect(&mut r, &[0x6c])?;
-        let deposit = match crate::witness::push(&mut r)? {
-            b"authorizeForPeer" => true,
-            b"unAuthorizeForPeer" => false,
+        let method = match crate::witness::push(&mut r)? {
+            b"authorizeForPeer" => Method::Authorize,
+            b"unAuthorizeForPeer" => Method::Revoke,
+            b"withdraw" => Method::Withdraw,
             _ => return Err("unsupported governance method".into()),
         };
         if crate::witness::push(&mut r)? != super::address(7)
             || r.rest != b"\x00\x68\x16Ontology.Native.Invoke"
-            || amount == 0
+            || (method != Method::Withdraw || h > crate::network::NEW_WITHDRAW_BLOCK)
+                && amounts.contains(&0)
         {
             return Err("invalid governance call".into());
         }
         Ok(Self {
             owner,
-            peer,
-            amount,
-            deposit,
+            entries: peers.into_iter().zip(amounts).collect(),
+            method,
         })
     }
 }
@@ -157,73 +210,78 @@ impl State {
         }
         Ok(())
     }
-    // Mutates an unpublished image. All fallible checks precede publication.
+    // Stage only the affected (peer, delegator) rows. An invalid late entry must
+    // also leave an image reusable when the proposer tries the next pending call.
     pub fn invoke(&mut self, call: Call) -> NodeResult<()> {
         let who = hex::encode(call.owner);
-        let balance = self
+        let mut balance = *self
             .balances
-            .get_mut(&who)
+            .get(&who)
             .ok_or("unknown private stake account")?;
-        let peer = self
-            .peers
-            .get_mut(&call.peer)
-            .ok_or("unknown governance peer")?;
-        let mut p = peer.positions.get(&who).cloned().unwrap_or_default();
-        let mut n = u64::from(call.amount);
-        if call.deposit {
-            if who == peer.owner || !n.is_multiple_of(500) {
-                return Err("invalid delegation owner or amount".into());
+        let mut escrow = self.escrow;
+        let mut changes = BTreeMap::new();
+        for (mut id, amount) in call.entries {
+            let n = u64::from(amount);
+            if call.method == Method::Withdraw {
+                // Go keys authorization storage by decoded bytes, including their full length.
+                hex::decode(&id)?;
+                id.make_ascii_lowercase();
+                if n == 0 && !self.peers.contains_key(&id) {
+                    continue;
+                }
             }
-            let total = peer.total_pos.checked_add(n).ok_or("peer stake overflow")?;
-            // Private genesis sets PosLimit=20 and MaxAuthorize=20*InitPos.
-            if total
-                > peer
-                    .init_pos
-                    .checked_mul(20)
-                    .ok_or("peer stake limit overflow")?
-            {
-                return Err("peer stake limit exceeded".into());
+            let peer = self.peers.get(&id).ok_or("unknown governance peer")?;
+            let (weight, p) = changes.entry(id).or_insert_with(|| {
+                (
+                    peer.total_pos,
+                    peer.positions.get(&who).cloned().unwrap_or_default(),
+                )
+            });
+            match call.method {
+                Method::Authorize => {
+                    if who == peer.owner || !n.is_multiple_of(500) {
+                        return Err("invalid delegation owner or amount".into());
+                    }
+                    *weight = weight.checked_add(n).ok_or("peer stake overflow")?;
+                    if *weight
+                        > peer
+                            .init_pos
+                            .checked_mul(20)
+                            .ok_or("peer stake limit overflow")?
+                    {
+                        return Err("peer stake limit exceeded".into());
+                    }
+                    balance = balance.checked_sub(n).ok_or("insufficient ONT")?;
+                    escrow = escrow.checked_add(n).ok_or("escrow overflow")?;
+                    p.new = p.new.checked_add(n).ok_or("delegation overflow")?;
+                }
+                Method::Revoke => {
+                    let removed = p.revoke(peer.consensus, n)?;
+                    *weight = weight.checked_sub(removed).ok_or("peer stake underflow")?;
+                }
+                Method::Withdraw => {
+                    p.unfrozen = p
+                        .unfrozen
+                        .checked_sub(n)
+                        .ok_or("insufficient unfrozen ONT")?;
+                    escrow = escrow
+                        .checked_sub(n)
+                        .ok_or("insufficient governance escrow")?;
+                    balance = balance.checked_add(n).ok_or("account balance overflow")?;
+                }
             }
-            let remaining = balance.checked_sub(n).ok_or("insufficient ONT")?;
-            let escrow = self.escrow.checked_add(n).ok_or("escrow overflow")?;
-            p.new = p.new.checked_add(n).ok_or("delegation overflow")?;
-            peer.total_pos = total;
-            *balance = remaining;
-            self.escrow = escrow;
-        } else {
-            let active = if peer.consensus {
-                &mut p.consensus
-            } else {
-                &mut p.candidate
-            };
-            let available = active.checked_add(p.new).ok_or("active stake overflow")?;
-            if available < 500 {
-                n = available;
-            } else if !n.is_multiple_of(500) {
-                return Err("invalid withdrawal multiple".into());
-            }
-            let recent = n.min(p.new);
-            let frozen = n - recent;
-            *active = active
-                .checked_sub(frozen)
-                .ok_or("insufficient delegated stake")?;
-            p.new -= recent;
-            p.unfrozen = p
-                .unfrozen
-                .checked_add(recent)
-                .ok_or("withdrawal overflow")?;
-            let bucket = if peer.consensus {
-                &mut p.withdraw_consensus
-            } else {
-                &mut p.withdraw_candidate
-            };
-            *bucket = bucket.checked_add(frozen).ok_or("withdrawal overflow")?;
-            peer.total_pos = peer
-                .total_pos
-                .checked_sub(n)
-                .ok_or("peer stake underflow")?;
         }
-        peer.positions.insert(who, p);
+        for (id, (weight, p)) in changes {
+            let peer = self.peers.get_mut(&id).expect("staged an existing peer");
+            peer.total_pos = weight;
+            if call.method == Method::Withdraw && p == Position::default() {
+                peer.positions.remove(&who);
+            } else {
+                peer.positions.insert(who.clone(), p);
+            }
+        }
+        self.balances.insert(who, balance);
+        self.escrow = escrow;
         Ok(())
     }
     pub fn commit_dpos(
@@ -263,5 +321,83 @@ impl State {
         self.height = height;
         self.seed = seed;
         Ok(())
+    }
+}
+
+impl Position {
+    fn revoke(&mut self, consensus: bool, requested: u64) -> NodeResult<u64> {
+        let (active, frozen) = if consensus {
+            (&mut self.consensus, &mut self.withdraw_consensus)
+        } else {
+            (&mut self.candidate, &mut self.withdraw_candidate)
+        };
+        let available = active
+            .checked_add(self.new)
+            .ok_or("active stake overflow")?;
+        let n = if available < 500 {
+            available
+        } else {
+            if !requested.is_multiple_of(500) {
+                return Err("invalid withdrawal multiple".into());
+            }
+            requested
+        };
+        let recent = n.min(self.new);
+        let vested = n - recent;
+        *active = active
+            .checked_sub(vested)
+            .ok_or("insufficient delegated stake")?;
+        self.new -= recent;
+        self.unfrozen = self
+            .unfrozen
+            .checked_add(recent)
+            .ok_or("withdrawal overflow")?;
+        *frozen = frozen.checked_add(vested).ok_or("withdrawal overflow")?;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_late_withdrawal_preserves_the_proposers_working_state() {
+        let owner = [1; 20];
+        let who = hex::encode(owner);
+        let mut state = State {
+            view: 1,
+            height: 0,
+            seed: [0; 32],
+            balances: BTreeMap::from([(who.clone(), 5)]),
+            escrow: 25,
+            peers: BTreeMap::from([(
+                "aa".into(),
+                Peer {
+                    init_pos: 5,
+                    total_pos: 0,
+                    owner: String::new(),
+                    consensus: false,
+                    positions: BTreeMap::from([(
+                        who.clone(),
+                        Position {
+                            unfrozen: 20,
+                            ..Position::default()
+                        },
+                    )]),
+                },
+            )]),
+        };
+        let claim = |amount| Call {
+            owner,
+            method: Method::Withdraw,
+            entries: vec![("AA".into(), 10), ("aa".into(), amount)],
+        };
+        let before = serde_json::to_vec(&state).unwrap();
+        assert!(state.invoke(claim(11)).is_err());
+        assert_eq!(before, serde_json::to_vec(&state).unwrap());
+        state.invoke(claim(10)).unwrap();
+        assert_eq!((state.balances[&who], state.escrow), (25, 5));
+        assert!(!state.peers["aa"].positions.contains_key(&who));
     }
 }

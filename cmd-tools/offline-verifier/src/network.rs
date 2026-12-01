@@ -2,6 +2,8 @@
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
+pub(crate) const NEW_WITHDRAW_BLOCK: u32 = 2_800_000;
+
 pub struct Checkpoint {
     pub height: u32,
     pub block_hash: &'static str,
@@ -197,7 +199,7 @@ impl Network {
           "adjusted_gas_refund_block":h==13_920_628,"fee_split_fix":h>self.fee_split,
           "strict_ont_transfer":h>self.last_wrapping,"burn_ong_method":h>=self.burn,
           "strict_quorum":h>=self.quorum,"prague":h>=self.prague,"legacy_contracts_disabled":h>=self.legacy_end,
-          "extra_signers":h>=self.extra_signers,"governance_v2":h>=414_100,"new_withdraw":h>2_800_000,
+          "extra_signers":h>=self.extra_signers,"governance_v2":h>=414_100,"new_withdraw":h>NEW_WITHDRAW_BLOCK,
           "cross_chain_new_proof":h>0,"after_holder_deadline":time>self.holder_deadline})
     }
 }

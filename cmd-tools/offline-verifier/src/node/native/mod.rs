@@ -35,7 +35,7 @@ fn key(id: u8, parts: &[&[u8]]) -> Vec<u8> {
     }
     k
 }
-fn varbytes(out: &mut Vec<u8>, v: &[u8]) {
+pub(in crate::node) fn varbytes(out: &mut Vec<u8>, v: &[u8]) {
     let n = v.len();
     match n {
         0..=252 => out.push(n as u8),

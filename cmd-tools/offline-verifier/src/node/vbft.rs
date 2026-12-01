@@ -363,6 +363,21 @@ mod tests {
     }
 
     #[test]
+    fn historical_rosters_exclude_candidates_292_and_504() {
+        for raw in [
+            include_bytes!("../../node-testdata/20985689.bin").as_slice(),
+            CONFIG,
+        ] {
+            let header = read_header(&mut Reader { rest: raw }).unwrap();
+            let committee = Committee::parse(&info(&header).unwrap()["new_chain_config"]).unwrap();
+            assert_eq!(committee.by_index.len(), 15);
+            for index in [292, 504] {
+                assert!(!committee.by_index.contains_key(&index));
+            }
+        }
+    }
+
+    #[test]
     fn real_committee_enforces_quorum_membership_and_distinct_signers() {
         let cfg = read_header(&mut Reader { rest: CONFIG }).unwrap();
         let c = Committee::parse(&info(&cfg).unwrap()["new_chain_config"]).unwrap();
