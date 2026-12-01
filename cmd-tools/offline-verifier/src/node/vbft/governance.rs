@@ -1,8 +1,13 @@
 //! Fixed candidate stakes for an explicitly configured private genesis.
 use super::{Committee, NodeResult};
-use crate::Hash;
+use crate::{
+    node::native::staking::{Peer as StakePeer, State},
+    Hash,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Serialize, Deserialize)]
@@ -16,6 +21,8 @@ struct Candidate {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pool {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    balances: Option<BTreeMap<String, u64>>,
     l: u32,
     candidates: Vec<Candidate>,
 }
@@ -93,6 +100,9 @@ impl Pool {
             .iter()
             .try_fold(0u64, |sum, p| sum.checked_add(p.stake))
             .ok_or("top committee stake sum overflow")?;
+        if let Some(state) = pool.genesis_state(cfg)? {
+            state.validate_genesis()?;
+        }
         Ok(Some(pool))
     }
 
@@ -104,32 +114,96 @@ impl Pool {
             .map(|p| u32::from(p.index))
     }
 
-    pub(super) fn next(&self, active: &Value, last: u32, height: u32) -> NodeResult<Config<'_>> {
+    pub(in crate::node) fn dynamic(&self) -> bool {
+        self.balances.is_some()
+    }
+    pub(in crate::node) fn genesis_state(&self, cfg: &Value) -> NodeResult<Option<State>> {
+        let Some(balances) = &self.balances else {
+            return Ok(None);
+        };
+        let active = Committee::parse(cfg)?;
+        let mut peers = BTreeMap::new();
+        let mut escrow = 0u64;
+        for p in &self.candidates {
+            let pk = hex::decode(&p.id)?;
+            let mut script = vec![33];
+            script.extend(&pk);
+            script.push(0xac);
+            let owner = hex::encode(ripemd::Ripemd160::digest(Sha256::digest(script)));
+            escrow = escrow
+                .checked_add(p.stake)
+                .ok_or("initial escrow overflow")?;
+            peers.insert(
+                p.id.clone(),
+                StakePeer {
+                    init_pos: p.stake,
+                    total_pos: 0,
+                    owner,
+                    consensus: active.keys.contains(&pk),
+                    positions: BTreeMap::new(),
+                },
+            );
+        }
+        Ok(Some(State {
+            view: 1,
+            height: 0,
+            seed: [0; 32],
+            balances: balances.clone(),
+            escrow,
+            peers,
+        }))
+    }
+    pub(super) fn next<'a>(
+        &'a self,
+        active: &Value,
+        last: u32,
+        height: u32,
+        state: Option<&State>,
+    ) -> NodeResult<Config<'a>> {
         let field = |k: &str| -> NodeResult<u32> {
             Ok(u32::try_from(
                 active[k].as_u64().ok_or("invalid active config")?,
             )?)
         };
         let n = field("n")?;
-        let peers = self
-            .candidates
-            .get(..n as usize)
-            .ok_or("committee exceeds candidate count")?;
+        if self.dynamic() != state.is_some()
+            || state.is_some_and(|s| {
+                s.height != last || active["view"].as_u64() != Some(u64::from(s.view))
+            })
+        {
+            return Err("governance state differs from parent view".into());
+        }
+        let mut peers = Vec::with_capacity(self.candidates.len());
+        for p in &self.candidates {
+            let stake = if let Some(s) = state {
+                let peer = s.peers.get(&p.id).ok_or("missing governance peer")?;
+                peer.init_pos
+                    .checked_add(peer.total_pos)
+                    .ok_or("peer weight overflow")?
+            } else {
+                p.stake
+            };
+            peers.push((p, stake));
+        }
+        peers.sort_unstable_by(|(a, x), (b, y)| y.cmp(x).then_with(|| b.id.cmp(&a.id)));
+        peers.truncate(n as usize);
         let sum = peers
             .iter()
-            .try_fold(0u64, |s, p| s.checked_add(p.stake))
+            .try_fold(0u64, |s, (_, w)| s.checked_add(*w))
             .ok_or("committee stake overflow")?;
         let scale = self.l / n - 1;
         let mut table = Vec::with_capacity(self.l as usize);
-        for (i, p) in peers.iter().enumerate() {
-            let rank = if p.stake == 0 {
+        for (i, (_, weight)) in peers.iter().enumerate() {
+            let rank = if *weight == 0 {
                 1
             } else {
-                (p.stake as f64 * f64::from(scale) * f64::from(n) / sum as f64).ceil() as usize
+                (*weight as f64 * f64::from(scale) * f64::from(n) / sum as f64).ceil() as usize
             };
             table.extend(std::iter::repeat_n(i, rank));
         }
-        let seed = if last == 0 {
+        let seed = if let Some(s) = state {
+            s.seed
+        } else if last == 0 {
             [0; 32]
         } else {
             super::system_hash(&super::system_transaction(last))
@@ -149,7 +223,7 @@ impl Pool {
                 &Shuffle {
                     txid: seed,
                     height,
-                    node_id: &peers[table[i]].id,
+                    node_id: &peers[table[i]].0.id,
                     index: i,
                 },
             )?;
@@ -170,12 +244,12 @@ impl Pool {
             peer_handshake_timeout: 0,
             peers: peers
                 .iter()
-                .map(|p| Peer {
+                .map(|(p, _)| Peer {
                     index: p.index,
                     id: &p.id,
                 })
                 .collect(),
-            pos_table: table.into_iter().map(|i| peers[i].index).collect(),
+            pos_table: table.into_iter().map(|i| peers[i].0.index).collect(),
             interval: field("MaxBlockChangeView")?,
         })
     }
@@ -201,7 +275,7 @@ mod tests {
         let mut info =
             json!({"local_governance":{"l":8,"candidates":candidates},"new_chain_config":cfg});
         let pool = Pool::from_genesis(&info).unwrap().unwrap();
-        let mut seats = pool.next(&cfg, 0, 3).unwrap().pos_table;
+        let mut seats = pool.next(&cfg, 0, 3, None).unwrap().pos_table;
         seats.sort_unstable();
         assert_eq!(seats, [0, 1, 2, 3]); // One position per selected zero-stake peer.
         for (path, value) in [

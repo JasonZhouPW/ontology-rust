@@ -1,4 +1,5 @@
 mod proofs;
+mod stakes;
 use super::{vbft, NodeResult};
 use crate::{display, verify_block, Hash, VerifiedBlock};
 use redb::{
@@ -306,6 +307,9 @@ impl Store {
         let mut config = w.open_table(CONFIG)?;
         if height == 0 {
             let (h, s) = vbft::anchor_config(raw, raw, hash)?;
+            if let Some(state) = stakes::initial(&s)? {
+                stakes::write(&w, &serde_json::to_vec(&state)?)?;
+            }
             config.insert("initial", (h, s.as_str()))?;
             config.insert("active", (h, s.as_str()))?;
         }
@@ -446,15 +450,21 @@ impl Store {
         let h = crate::read_header(&mut crate::Reader { rest: raw.value() })?;
         let (cfg_height, cfg) = active(&r, "active")?.ok_or("missing committee")?;
         let nodes = r.open_table(proofs::NODES)?;
-        vbft::live::Context::new(
+        if h.hash != parent {
+            return Err("invalid parent hash index".into());
+        }
+        let mut ctx = vbft::live::Context::new(
             height,
-            parent,
-            h.timestamp,
-            h.payload,
+            &h,
             cfg_height,
             &cfg,
+            || stakes::read(&r),
             |leaf| proofs::candidate_root(&nodes, height, leaf),
-        )
+        )?;
+        if stakes::enabled() {
+            ctx.stake_store = Some(self.clone());
+        }
+        Ok(ctx)
     }
     pub fn next_round(&self) -> NodeResult<serde_json::Value> {
         let read = self.0.begin_read()?;
@@ -527,16 +537,28 @@ impl Store {
             {
                 proofs::verify_block_root(&r.open_table(proofs::NODES)?, &block)?;
             }
+            let mut stake = if block.transactions.is_empty() {
+                None
+            } else {
+                stakes::read(&r)?
+            };
             let rotation = match active(&r, "active")? {
                 Some((h, cfg)) => {
                     let parent = blocks.get(tip)?.ok_or("missing parent")?;
-                    vbft::validate_next(&raw, parent.value(), h, &cfg, &block)?
+                    vbft::validate_next(&raw, parent.value(), h, &cfg, &block, stake.as_ref())?
                 }
                 None if block.governance => {
                     return Err("governance transaction requires a certified block".into())
                 }
                 None => None,
             };
+            let stake_write =
+                if let Some(s) = stake.as_mut().filter(|_| !block.transactions.is_empty()) {
+                    stakes::execute(s, &block, &raw, rotation.as_deref())?;
+                    Some(serde_json::to_vec(s)?)
+                } else {
+                    None
+                };
             let mut expired = Vec::new();
             let transition = block.height.checked_add(1) == Some(crate::network().extra_signers);
             let seq = meta(&m, "pool_seq")?;
@@ -557,6 +579,9 @@ impl Store {
                 continue;
             }
             drop(m);
+            if let Some(bytes) = stake_write {
+                stakes::write(&w, &bytes)?;
+            }
             if let Some(cfg) = rotation {
                 w.open_table(CONFIG)?
                     .insert("active", (block.height, cfg.as_str()))?;
@@ -651,6 +676,16 @@ impl Store {
         }
         let (tip, _) = self.tip()?;
         let tx = pending_transaction(raw, tip.checked_add(1).ok_or("height overflow")?)?;
+        let min_price = if stakes::enabled() {
+            self.governance_state()?
+                .invoke(super::native::staking::Call::decode(
+                    raw,
+                    tip.checked_add(1).ok_or("height overflow")?,
+                )?)?;
+            0
+        } else {
+            min_price
+        };
         let hash = tx.hash;
         let id = display(hash);
         if expected.is_some_and(|s| s != id) {
@@ -879,6 +914,10 @@ impl Store {
         let index = read.open_table(INDEX)?;
         let (tip, tip_hash) = head(&read)?;
         let mut cfg = active(&read, "initial")?;
+        let mut stake = match &cfg {
+            Some((_, s)) => stakes::initial(s)?,
+            None => None,
+        };
         let mut parent: Option<(u32, Hash, Vec<u8>)> = None;
         let mut tx_count = 0u64;
         for entry in blocks.iter()? {
@@ -905,7 +944,11 @@ impl Store {
                     return Err(format!("broken chain at {h}").into());
                 }
                 if let Some((ch, c)) = &cfg {
-                    if let Some(next) = vbft::validate_next(raw, bytes, *ch, c, &block)? {
+                    let next = vbft::validate_next(raw, bytes, *ch, c, &block, stake.as_ref())?;
+                    if let Some(s) = &mut stake {
+                        stakes::execute(s, &block, raw, next.as_deref())?;
+                    }
+                    if let Some(next) = next {
                         cfg = Some((h, next));
                     }
                 } else if block.governance {
@@ -951,6 +994,7 @@ impl Store {
             || blocks.len()? != hashes.len()?
             || tx_count != index.len()?
             || cfg != active(&read, "active")?
+            || stake != stakes::read(&read)?
         {
             return Err("ledger counts or active committee mismatch".into());
         }

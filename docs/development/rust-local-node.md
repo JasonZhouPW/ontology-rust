@@ -2,6 +2,35 @@
 
 Rust 节点默认使用 Ontology 主网，启动时可用 `--network polaris` 选择测试网。两网均内置创世块，也支持指定可信锚点，支持 Ontology TCP 节点发现、回环 HTTP 同步、VBFT 跟随验证、持久化交易池和 WASM 合约预执行。区块导入、网络同步和交易入池复用 Rust 解码及验签代码，运行时无需 Go 进程。通过 `node` 子命令操作。[命令入口](../../cmd-tools/offline-verifier/src/node/mod.rs)
 
+## 由链上委托驱动的 VBFT 换届（2026-12-01）
+
+本地创世的 `--governance POOL.json` 现在接受可选的 `balances` 对象。键为 20 字节地址的小写 wire hex，值为初始可用的整数 ONT。配置该字段后，候选人的 `stake` 作为自有质押存入治理托管余额。节点在普通块中执行签名委托，在换届块中用**已提交父块**的治理视图、交易哈希及各候选人的 `InitPos + TotalPos` 独立推导成员和席位。新委员会从下一高度生效。省略 `balances` 的创世沿用固定权益规则。[治理状态](../../cmd-tools/offline-verifier/src/node/native/staking.rs) · [委员会计算](../../cmd-tools/offline-verifier/src/node/vbft/governance.rs)
+
+当前支持 Go 的 `BuildNativeInvokeCode` 为 `AuthorizeForPeerParam` 生成的单节点 `authorizeForPeer` 和 `unAuthorizeForPeer` 调用。用户签署交易后通过 `node submit DB TX.bin` 入池。提案者可以在一个普通块中包含一笔调用，背书节点从消息中取出交易，依据本地父块重算普通块和空块哈希。系统换届块只含与高度绑定的 `commitDpos`。测试网络采用零 GasPrice、GasLimit 至少 20,000、付款人作为委托人的规则。最小委托单位为 500 ONT，单节点可接受的总委托上限为自有质押的 20 倍。
+
+redb 的同一个事务写入区块、交易索引、活动委员会及变动后的质押状态，并移除已入块交易。通过 `node governance-state DB` 可读取委托人可用余额、托管余额、各节点委托明细，以及最近一次换届的高度、视图和种子。原生查询入口 `node native-call` 支持读取这份状态的 `getView` 和 `getAuthorizeInfo`。离线命令 `node check DB` 从创世重放签名交易及换届，然后与库中状态核对。[提交与重放](../../cmd-tools/offline-verifier/src/node/store/stakes.rs)
+
+### 本机 ARM64 逐块对照
+
+五个 Rust 进程通过回环 TCP 出块。Go 从同等创世分配出发，用生产 NeoVM 和治理合约执行收到的交易字节，在每次换届前调用生产函数 `getChainConfig` 读取自己的治理存储。独立 Rust 库逐块导入，从高度 1 到 29 对照父哈希、提案角色、VRF、证书、交易根、累计区块根、ONT 余额、节点身份和六类委托余额。
+
+| 高度 | 交易与结果 |
+|---|---|
+| 1–3 | 初始自有质押为 400、300、200、100、50 ONT。委托人向索引 4 的候补节点委托 500 ONT，可用余额从 750 降至 250，治理托管从 1,050 增至 1,550。 |
+| 4 | 旧委员会签署换届块。索引 4 的有效权益为 550，新委员会按 4、0、1、2 排列。用旧质押额计算并由旧委员会重新签署的另一份配置被拒绝，链尖和质押状态均保留原值。 |
+| 5–8 | 委托人撤销同一笔 500 ONT。有效权益当块下降，资金进入共识节点冻结栏。高度 8 换届恢复成员 0、1、2、3，500 ONT 转入候选冻结栏。 |
+| 9–13 | 高度 12 换届后，500 ONT 进入可领取栏。实际 ONT 仍在治理托管账户。索引 4 的进程复用原账本与签名日志重启后追上其余节点。 |
+| 14–29 | 高度 16、20、24 和 28 再次换届。高度 28 的父治理视图为 7，Go 进入第二版 `executeCommitDpos2`。七次换届的配置与 Go 相同，六个账本（五个节点及独立重放库）均通过完整性检查。 |
+
+从 Go 基线中的 `cmd-tools/offline-verifier` 目录运行以下命令。差分用例会创建临时账本与测试密钥，结束后停止验证人。[可执行差分用例](../../cmd-tools/offline-verifier/reference/testdata/vbft_stakes_test.go)
+
+```sh
+cargo build --release --locked
+python3 -B build_native_reference.py /tmp/ontology-stake-go --test-vbft
+```
+
+兼容范围限于本地创世、固定候选集和上述两种签名调用，质押状态存为有界的整份快照。批量委托、代理授权、领取退出质押、节点注册与惩罚、参数变更、Gas 扣费、ONG 解绑定与奖励分配仍需接入。对照覆盖投票权益和 ONT 质押余额；整块执行状态根尚未验证，`executed_height` 仍为空。主网和 Polaris 按原规则跟随，本轮使用本机回环和既有历史样本。
+
 ## 本地固定权益委员会换届（2026-12-01）
 
 本地创世支持可选参数 `--governance POOL.json`。首届委员会来自命令行的 K 个公钥，按顺序分配索引 0 至 K−1。创世文件同时绑定候选人的索引、压缩 P-256 公钥和固定权益。五个进程可以从同一创世启动，候补节点先跟随，在新委员会生效后自动参与投票。候选池计入创世哈希，节点还为该模式派生独立的账本标识，防止旧程序用不同的换届规则写入同一个库。[创世与在线共识](../../cmd-tools/offline-verifier/src/node/vbft/live.rs)

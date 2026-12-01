@@ -21,6 +21,7 @@ const MAX_MESSAGE: usize = 16 * 1024;
 const RANK_DELAY: Duration = Duration::from_secs(5);
 
 pub(in crate::node) struct Context {
+    pub(in crate::node) stake_store: Option<Store>,
     round: Round,
     parent: Hash,
     time: u32,
@@ -35,14 +36,13 @@ pub(in crate::node) struct Context {
 impl Context {
     pub(in crate::node) fn new(
         height: u32,
-        parent: Hash,
-        time: u32,
-        info: &[u8],
+        parent: &crate::Header,
         cfg_height: u32,
         cfg: &str,
+        stake: impl FnOnce() -> NodeResult<Option<crate::node::native::staking::State>>,
         candidate_root: impl FnOnce(Hash) -> NodeResult<Hash>,
     ) -> NodeResult<Self> {
-        let previous = serde_json::from_slice(info)?;
+        let previous = serde_json::from_slice(parent.payload)?;
         let config = serde_json::from_str(cfg)?;
         let round = Round::from_parent(height, &previous, &config)?;
         let n = round.committee.keys.len();
@@ -64,7 +64,7 @@ impl Context {
             .governance
             .as_ref()
             .filter(|_| scheduled)
-            .map(|pool| pool.next(&config, cfg_height, height))
+            .map(|pool| pool.next(&config, cfg_height, height, stake()?.as_ref()))
             .transpose()?;
         let paused = scheduled && transition.is_none();
         let (transaction, tx_root) = if transition.is_some() {
@@ -75,9 +75,10 @@ impl Context {
             (Vec::new(), [0; 32])
         };
         Ok(Self {
+            stake_store: None,
             round,
-            parent,
-            time,
+            parent: parent.hash,
+            time: parent.timestamp,
             previous,
             cfg_height,
             root: candidate_root(tx_root)?,
@@ -91,7 +92,14 @@ impl Context {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         Ok(time > self.time && u64::from(time) <= now.saturating_add(600))
     }
-    fn header(&self, leader: u32, value: &[u8], proof: &[u8], time: u32) -> NodeResult<Vec<u8>> {
+    fn header(
+        &self,
+        leader: u32,
+        value: &[u8],
+        proof: &[u8],
+        time: u32,
+        roots: (Hash, Hash),
+    ) -> NodeResult<Vec<u8>> {
         #[derive(serde::Serialize)]
         struct Info<'a> {
             leader: u32,
@@ -109,8 +117,8 @@ impl Context {
         };
         let mut raw = vec![0; 4];
         raw.extend(self.parent);
-        raw.extend(self.tx_root);
-        raw.extend(self.root);
+        raw.extend(roots.0);
+        raw.extend(roots.1);
         raw.extend(time.to_le_bytes());
         raw.extend(self.round.height.to_le_bytes());
         raw.extend(u64::from(self.round.height).to_le_bytes());
@@ -184,6 +192,7 @@ fn envelope(sender: u32, key: &SigningKey, msg: &[u8]) -> Vec<u8> {
     out
 }
 struct Proposal {
+    transaction: Vec<u8>,
     header: Vec<u8>,
     hash: Hash,
     sig: Vec<u8>,
@@ -288,20 +297,50 @@ impl State {
             return Ok(false);
         }
         let time = msg.u32()?;
-        if !self.ctx.valid_time(time)?
-            || msg.length()? != usize::from(self.ctx.transition.is_some())
-            || msg.take(self.ctx.transaction.len())? != self.ctx.transaction
-        {
+        if !self.ctx.valid_time(time)? {
             return Ok(false);
         }
-        let header = self.ctx.header(sender, value, proof, time)?;
+        let count = msg.length()?;
+        let mut roots = (self.ctx.tx_root, self.ctx.root);
+        let raw = if self.ctx.transition.is_some() {
+            if count != 1 || msg.take(self.ctx.transaction.len())? != self.ctx.transaction {
+                return Err("invalid system transaction".into());
+            }
+            self.ctx.transaction.as_slice()
+        } else if count == 0 {
+            &[]
+        } else {
+            let store = self
+                .ctx
+                .stake_store
+                .as_ref()
+                .filter(|_| count == 1)
+                .ok_or("unsupported proposal transactions")?;
+            let start = msg.rest;
+            crate::parse_transaction(&mut msg, round.height)?;
+            let raw = &start[..start.len() - msg.rest.len()];
+            roots = store.stake_roots(raw, round.height, self.ctx.parent)?;
+            raw
+        };
+        let header = self.ctx.header(sender, value, proof, time, roots)?;
         let hash = crate::hash(&header);
-        if msg.take(32)? != hash || msg.take(32)? != hash {
+        let empty_hash = if roots.0 == self.ctx.tx_root {
+            hash
+        } else {
+            crate::hash(&self.ctx.header(
+                sender,
+                value,
+                proof,
+                time,
+                (self.ctx.tx_root, self.ctx.root),
+            )?)
+        };
+        if msg.take(32)? != hash || msg.take(32)? != empty_hash {
             return Err("proposal header mismatch".into());
         }
         let sig = msg.blob()?;
         crate::signature(key, &hash, sig)?;
-        crate::signature(key, &hash, msg.blob()?)?;
+        crate::signature(key, &empty_hash, msg.blob()?)?;
         if !msg.rest.is_empty() {
             return Err("trailing proposal".into());
         }
@@ -315,6 +354,7 @@ impl State {
             sender,
             Votes {
                 proposal: Proposal {
+                    transaction: raw.to_vec(),
                     header,
                     hash,
                     sig: sig.to_vec(),
@@ -462,7 +502,23 @@ impl State {
                         .ok_or("missing VRF")?,
                 )?;
                 let time = self.ctx.time.checked_add(1).ok_or("timestamp overflow")?;
-                let hash = crate::hash(&self.ctx.header(leader, &value, &proof, time)?);
+                let empty_roots = (self.ctx.tx_root, self.ctx.root);
+                let empty_hash =
+                    crate::hash(&self.ctx.header(leader, &value, &proof, time, empty_roots)?);
+                let mut raw = self.ctx.transaction.clone();
+                let mut hash = empty_hash;
+                if let Some(stake) = self
+                    .ctx
+                    .stake_store
+                    .as_ref()
+                    .filter(|_| self.ctx.transition.is_none())
+                {
+                    if let Some(user) = stake.propose_stake(height, self.ctx.parent)? {
+                        let roots = stake.stake_roots(&user, height, self.ctx.parent)?;
+                        hash = crate::hash(&self.ctx.header(leader, &value, &proof, time, roots)?);
+                        raw = user;
+                    }
+                }
                 if self.may_sign(leader, hash) {
                     self.lock(key, journal, leader, hash)?;
                     let sig = sign(key, &hash);
@@ -472,12 +528,12 @@ impl State {
                     blob(&mut msg, &proof);
                     msg.extend(height.to_le_bytes());
                     msg.extend(time.to_le_bytes());
-                    msg.push(u8::from(self.ctx.transition.is_some()));
-                    msg.extend(&self.ctx.transaction);
+                    msg.push(u8::from(!raw.is_empty()));
+                    msg.extend(&raw);
                     msg.extend(hash);
-                    msg.extend(hash);
+                    msg.extend(empty_hash);
                     blob(&mut msg, &sig);
-                    blob(&mut msg, &sig);
+                    blob(&mut msg, &sign(key, &empty_hash));
                     self.receive(envelope(leader, key, &msg).into())?;
                 } else {
                     // On restart the journal may already name a fallback. Keep listening
@@ -556,8 +612,8 @@ impl State {
             for (_, s) in entries {
                 blob(&mut block, s);
             }
-            block.extend(u32::from(self.ctx.transition.is_some()).to_le_bytes());
-            block.extend(&self.ctx.transaction);
+            block.extend(u32::from(!v.proposal.transaction.is_empty()).to_le_bytes());
+            block.extend(&v.proposal.transaction);
             store.append(block)?;
             break;
         }
@@ -608,7 +664,13 @@ pub(in crate::node) fn start(
                     for msg in rx.try_iter().take(31) {
                         let _ = state.receive(msg);
                     }
-                    state.progress(&key, &journal, &mut store)?;
+                    if let Err(e) = state.progress(&key, &journal, &mut store) {
+                        // A follower may commit the parent successor while the proposer is reading its stake snapshot.
+                        if store.tip()?.0 != state.ctx.round.height - 1 {
+                            continue;
+                        }
+                        return Err(e);
+                    }
                     if state.since.elapsed() > Duration::from_secs(10) {
                         previous.clear();
                     }
@@ -656,11 +718,10 @@ mod tests {
         let info: serde_json::Value = serde_json::from_slice(h.payload).unwrap();
         let ctx = Context::new(
             1,
-            h.hash,
-            10,
-            h.payload,
+            &h,
             0,
             &info["new_chain_config"].to_string(),
+            || Ok(None),
             |_| Ok([7; 32]),
         )
         .unwrap();
@@ -682,6 +743,7 @@ mod tests {
             leader,
             Votes {
                 proposal: Proposal {
+                    transaction: vec![],
                     header: vec![],
                     hash: digest,
                     sig: vec![],
