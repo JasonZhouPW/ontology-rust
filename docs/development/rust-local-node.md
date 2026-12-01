@@ -262,9 +262,13 @@ curl -s -H 'Content-Type: application/json' -d '{"query":"{ getBlockByHeight(hei
 | `getgasprice` | 按 Go 的 101 个高度窗口寻找最近非空块并取交易 gas 价格的整数均值。需回退到治理状态及节点 gas 配置时返回错误。 |
 | REST `getallapi`、WS `heartbeat`、`getsessioncount`、`subscribe` | REST 返回实际登记的 GET 路由。每个 WS 会话可订阅已提交区块原文、区块 JSON 和交易哈希列表。超过 256 块积压时关闭会话，客户端可按最后收到的高度补查。请求订阅执行事件返回错误。 |
 | `getbalance`、`getbalancev2`、RPC `getbalancesv2` | 支持固定创世及其后连续空块。一次读取固定高度，批量查询保留地址顺序及重复项。后继区块含交易时返回执行状态不可用。 |
-| `getoep4balance`、`getallowance`、`getallowancev2`、`getunboundong`、`getgrantong` | 待原生执行层从创世重放 ONT、ONG、授权与合约状态。 |
+| `getallowance`、`getallowancev2` | 从已知代币状态读取指定资产、授权人和被授权人的额度。JSON-RPC 的 V2 名称沿用 Go 的旧单位；REST 的 `/allowancev2/` 也由 Go 的旧处理器响应，Action 为 `getallowance`。WebSocket 的 V2 动作使用最小单位。金额均为十进制字符串。 |
+| `getunboundong`、`getgrantong` | 前者读取 ONT 合约已授予该地址的 ONG 额度，后者使用持有人整数 ONT 余额、账户上次释放偏移和查询时钟，按所在网络的截止时间计算累计待释放量。两者使用 10⁻⁹ ONG 为单位。 |
+| `getoep4balance` | 待接入 OEP-4 合约执行状态。 |
 | `getstorage`、`getcontractstate`、`getsmartcodeevent` | 待实现可提交的 NeoVM/WASM 执行状态、合约注册表和每笔执行通知。现有 WASM 命令只能预执行其支持的只读调用。 |
 | `getcrosschainmsg`、`getcrossstatesproof`、`getcrossstatesleafhashes` | 待持久化跨链执行结果、消息签名及专用证明树。 |
+
+2026-12-01 在本机 ARM64 上使用 Go 的实际 JSON-RPC、REST、WebSocket 处理器对照了上述四个授权与释放接口。主网样本覆盖高度 0、6 的创世持币地址、ONT 合约和空地址，包括混合大小写资产名、Base58、40 位显示顺序 hex 及非法参数。四个新方法在两处高度共对照 150 份接口响应。两端以查询时钟计算，创世持币地址在这两处高度的 `getgrantong` 均返回 `"285897600000000000"`（10⁻⁹ ONG）；这是对该历史余额的释放估算。两个释放查询在 JSON-RPC 只接受 Base58，在 REST 和 WebSocket 也接受地址 hex。原生合约差分另覆盖正数授权和 V2 小数精度。本地 redb 只在固定创世到连续空块期间能确定这些余额。高度 7 出现首笔后继交易后，四个接口均返回 45001，直到有相应的已验证执行状态才可提供链尖数据。[接口对照用例](../../cmd-tools/offline-verifier/reference/api_test.go) · [代币计算](../../cmd-tools/offline-verifier/src/node/native/token.rs)
 
 标准 REST 路径可查询 `GET /api/v1`。例如 `/api/v1/block/details/hash/{hash}`、`/api/v1/transaction/{hash}`、`/api/v1/block/height/txhash/{hash}` 与 `/api/v1/merkleproof/{hash}`。RPC 错误保留 Ontology 的数字 `error`、`desc` 和 `result`。未知方法使用 Go 的 42001 / -32601 信封。Rust 对部分越界数值、超限请求及错误类型采用严格解析。全量 Go 错误字符串兼容仍待验证。[Go REST 注册表](../../http/restful/restful/server.go) · [Go RPC 注册表](../../http/jsonrpc/rpc_server.go) · [Rust 分发](../../cmd-tools/offline-verifier/src/node/api.rs)
 

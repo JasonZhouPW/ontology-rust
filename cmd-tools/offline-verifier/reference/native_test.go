@@ -226,6 +226,8 @@ func nativeBatch(t *testing.T, rust, name string, h, ts uint32) {
 	if h >= config.GetAddDecimalsHeight() {
 		call(ont, "transferV2", field(1, a, b, 19))
 		call(ont, "approveV2", field(a, b, 17))
+		call(ont, "allowance", field(a, b))
+		call(ont, "allowanceV2", field(a, b))
 		call(ont, "transferFromV2", field(b, a, b, 7))
 		call(ont, "balanceOfV2", field(b))
 		call(ont, "totalAllowanceV2", field(a))
@@ -242,6 +244,8 @@ func nativeBatch(t *testing.T, rust, name string, h, ts uint32) {
 	if h >= config.GetAddDecimalsHeight() {
 		call(ong, "transferV2", field(1, a, b, 19))
 		call(ong, "approveV2", field(a, b, 17))
+		call(ong, "allowance", field(a, b))
+		call(ong, "allowanceV2", field(a, b))
 		call(ong, "transferFromV2", field(b, a, b, 7))
 		call(ong, "balanceOfV2", field(b))
 	}

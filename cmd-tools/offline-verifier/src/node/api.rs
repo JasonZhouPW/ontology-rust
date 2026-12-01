@@ -31,6 +31,19 @@ impl Reply {
 pub(super) fn valid_id(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|v| v.is_ascii_hexdigit())
 }
+fn token_amount(
+    store: &Store,
+    read: impl FnOnce() -> NodeResult<u128>,
+) -> NodeResult<Option<Reply>> {
+    if store.genesis_token_height()?.is_none() {
+        return Ok(Some(Reply(
+            45001,
+            json!("token execution state unavailable"),
+        )));
+    }
+    Ok(Some(Reply(0, json!(read()?.to_string()))))
+}
+
 pub(super) fn query(
     store: &Store,
     peers: PeerStatus,
@@ -110,6 +123,35 @@ pub(super) fn query(
                 return Ok(Some(invalid()));
             };
             json!(h)
+        }
+        "getallowance" | "getallowancev2" => {
+            let address = |i: usize| args.get(i)?.as_str().and_then(projection::client_address);
+            let (Some(asset), Some(from), Some(to)) = (first.as_str(), address(1), address(2))
+            else {
+                return Ok(Some(Reply(42002, json!(""))));
+            };
+            let id = if asset.eq_ignore_ascii_case("ont") {
+                1
+            } else if asset.eq_ignore_ascii_case("ong") {
+                2
+            } else {
+                return Ok(Some(Reply(42002, json!(""))));
+            };
+            return token_amount(store, || {
+                super::native::genesis_allowance(id, from, to, method == "getallowancev2")
+            });
+        }
+        "getunboundong" | "getgrantong" => {
+            let Some(owner) = first.as_str().and_then(projection::client_address) else {
+                return Ok(Some(Reply(42002, json!(""))));
+            };
+            return token_amount(store, || {
+                if method == "getgrantong" {
+                    super::native::genesis_grant(owner)
+                } else {
+                    super::native::genesis_allowance(2, super::native::address(1), owner, false)
+                }
+            });
         }
         "getbalancesv2" => {
             if args.is_empty() || args.len() > 1024 {
@@ -237,6 +279,17 @@ pub(super) fn rpc(store: &mut Store, peers: PeerStatus, body: &[u8]) -> NodeResu
     let reply = match method {
         "sendrawtransaction" if args.is_empty() => Some(Reply(42002, Value::Null)),
         "sendrawtransaction" => Some(submit(store, &args[0], args.get(1).is_some_and(|v| v != 0))),
+        // Go JSON-RPC routes its V2 name to the legacy-unit allowance function.
+        "getallowancev2" => query(store, peers, "getallowance", args)?,
+        "getunboundong" | "getgrantong"
+            if args
+                .first()
+                .and_then(Value::as_str)
+                .and_then(projection::base58_address)
+                .is_none() =>
+        {
+            Some(Reply(42002, json!("")))
+        }
         "getblockheight" => None, // REST-only name
         _ => query(store, peers, method, args)?,
     };
@@ -266,6 +319,10 @@ const ROUTES: &[(&str, &str)] = &[
     ("node/syncstatus", "getsyncstatus"),
     ("balance/:addr", "getbalance"),
     ("balancev2/:addr", "getbalancev2"),
+    ("allowance/:asset/:from/:to", "getallowance"),
+    ("allowancev2/:asset/:from/:to", "getallowancev2"),
+    ("unboundong/:addr", "getunboundong"),
+    ("grantong/:addr", "getgrantong"),
     ("gasprice", "getgasprice"),
     ("merkleproof/:hash", "getmerkleproof"),
     ("version", "getversion"),
@@ -292,8 +349,14 @@ pub(super) fn rest(store: &Store, peers: PeerStatus, url: &str) -> NodeResult<Op
                 req["Height"] = json!(h);
                 true
             }
-            (":addr", Some(a)) => {
-                req["Addr"] = json!(a);
+            (":addr" | ":asset" | ":from" | ":to", Some(value)) => {
+                let field = match s {
+                    ":addr" => "Addr",
+                    ":asset" => "Asset",
+                    ":from" => "From",
+                    _ => "To",
+                };
+                req[field] = json!(value);
                 true
             }
             (":hash", Some(id)) => {
@@ -308,6 +371,13 @@ pub(super) fn rest(store: &Store, peers: PeerStatus, url: &str) -> NodeResult<Op
             {
                 req["Raw"] = json!(v);
             }
+            // Go's REST path matcher selects the legacy handler for /allowancev2/.
+            // WebSocket dispatch instead uses the exact action name.
+            let action = if action == "getallowancev2" {
+                "getallowance"
+            } else {
+                action
+            };
             return rest_action(store, peers, action, &req);
         }
     }
@@ -338,7 +408,13 @@ pub(super) fn rest_action(
         "getblockheightbytxhash" | "getmempooltxstate" | "getmerkleproof" => {
             (action, vec![id.clone()])
         }
-        "getbalance" | "getbalancev2" => (action, vec![req["Addr"].clone()]),
+        "getbalance" | "getbalancev2" | "getunboundong" | "getgrantong" => {
+            (action, vec![req["Addr"].clone()])
+        }
+        "getallowance" | "getallowancev2" => (
+            action,
+            vec![req["Asset"].clone(), req["From"].clone(), req["To"].clone()],
+        ),
         "gettransaction" => ("getrawtransaction", vec![id.clone(), verbose]),
         _ => (action, vec![]),
     };
