@@ -15,6 +15,8 @@ parser.add_argument("--test-genesis-sync", action="store_true",
                     help="sync the release Rust binary from a local Go ledger and REST handlers")
 parser.add_argument("--test-native", action="store_true",
                     help="compare mainnet and Polaris fork rules and native execution with the Rust release binary")
+parser.add_argument("--test-vbft", action="store_true",
+                    help="compare Rust round roles and signed commits with the Go consensus package")
 args = parser.parse_args()
 root = Path(__file__).resolve().parent
 package = root.parents[1] / "smartcontract/service/wasmvm"
@@ -73,3 +75,10 @@ with tempfile.TemporaryDirectory() as directory:
     if args.test_native:
         subprocess.run(["go", "test", "-count=1", "-overlay", str(overlay), "-run", "^TestRustNative$", "-v", "./reference"],
                        cwd=root, env={**os.environ, "ONT_GENESIS_TEST_ROOT": str(root)}, check=True)
+
+    if args.test_vbft:
+        package = root.parents[1] / "consensus/vbft"
+        files[str(package / "zz_rust_sign_test.go")] = str(root / "reference/testdata/vbft_sign_test.go")
+        overlay.write_text(json.dumps({"Replace": files}))
+        subprocess.run(["go", "test", "-count=1", "-overlay", str(overlay), "-run", "^TestRustVBFT", "-v", "./consensus/vbft"],
+                       cwd=root.parents[1], env={**os.environ, "ONT_GENESIS_TEST_ROOT": str(root)}, check=True)

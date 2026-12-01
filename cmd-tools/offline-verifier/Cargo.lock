@@ -1003,6 +1003,7 @@ dependencies = [
  "wasmi 0.40.0",
  "wasmi 0.5.1",
  "wasmparser 0.39.2",
+ "zeroize",
 ]
 
 [[package]]
