@@ -30,6 +30,7 @@ const USAGE: &str = "Usage: ont-offline-verify [--network mainnet|polaris|local:
   sync DB LOOPBACK_PEER:PORT
   vbft-local-keygen NEW_PRIVATE_KEY.raw
   vbft-local-genesis TIMESTAMP ROTATION_INTERVAL [--governance POOL.json] PUBLIC_KEY_HEX ...  (binary genesis on stdout)
+  governance-state DB
   vbft-round DB
   vbft-journal-init JOURNAL COMPRESSED_PUBLIC_KEY_HEX
   vbft-commit-replay DB JOURNAL HEIGHT  (32 raw signing key bytes on stdin)
@@ -89,22 +90,31 @@ pub fn run(args: &[OsString]) -> NodeResult<()> {
                 pool,
             )?)?;
         }
+        ["governance-state", db] => println!(
+            "{}",
+            serde_json::to_string(&Store::open(Path::new(db), false)?.governance_state()?)?
+        ),
         ["forks", h, t] => println!("{}", crate::network().rules(h.parse()?, t.parse()?)),
         ["native-methods", h] => println!("{}", native::methods(h.parse()?, false)),
         ["native-methods", h, "--preexec"] => println!("{}", native::methods(h.parse()?, true)),
         ["native-replay", path] => println!("{}", native::replay(&read_block(Path::new(path))?)?),
         ["native-call", db, contract, method, args] => {
-            let (height, time) = Store::open(Path::new(db), false)?.context()?;
-            println!(
-                "{}",
-                hex::encode(native::query(
-                    native::parse_address(contract)?,
-                    method,
-                    &hex::decode(args)?,
-                    height,
-                    time
-                )?)
-            );
+            let store = Store::open(Path::new(db), false)?;
+            let addr = native::parse_address(contract)?;
+            let input = hex::decode(args)?;
+            let output = if crate::network()
+                .governance
+                .as_ref()
+                .is_some_and(|p| p.dynamic())
+                && addr == native::address(7)
+                && matches!(*method, "getView" | "getAuthorizeInfo")
+            {
+                store.governance_state()?.read_abi(method, &input)?
+            } else {
+                let (height, time) = store.context()?;
+                native::query(addr, method, &input, height, time)?
+            };
+            println!("{}", hex::encode(output));
         }
         ["init", db] => {
             let mut store = Store::open(Path::new(db), true)?;

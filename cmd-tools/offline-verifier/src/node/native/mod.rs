@@ -2,6 +2,7 @@ mod header_sync;
 mod identity;
 mod registry;
 mod services;
+pub(crate) mod staking;
 mod token;
 
 use super::NodeResult;
@@ -11,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Address = [u8; 20];
 type Storage = BTreeMap<Vec<u8>, Vec<u8>>;
-fn address(id: u8) -> Address {
+pub(super) fn address(id: u8) -> Address {
     let mut a = [0; 20];
     a[19] = id;
     a

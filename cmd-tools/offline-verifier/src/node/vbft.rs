@@ -258,6 +258,7 @@ pub(super) fn validate_next(
     active_height: u32,
     config: &str,
     block: &crate::VerifiedBlock,
+    stake: Option<&super::native::staking::State>,
 ) -> NodeResult<Option<String>> {
     let mut r = Reader { rest: raw };
     let h = read_header(&mut r)?;
@@ -289,13 +290,13 @@ pub(super) fn validate_next(
     let last_config = config_height(&payload)?;
     if let Some(pool) = &crate::network().governance {
         let expected = if scheduled {
-            serde_json::to_value(pool.next(&cfg, active_height, h.height)?)?
+            serde_json::to_value(pool.next(&cfg, active_height, h.height, stake)?)?
         } else {
             Value::Null
         };
         if last_config != active_height
             || payload["new_chain_config"] != expected
-            || block.transactions.len() != usize::from(scheduled)
+            || block.transactions.len() > usize::from(scheduled || stake.is_some())
         {
             return Err("block differs from local governance transition".into());
         }
