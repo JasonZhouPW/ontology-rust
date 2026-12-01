@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	"github.com/ontio/ontology-crypto/keypair"
 	"github.com/ontio/ontology/account"
 	"github.com/ontio/ontology/common"
@@ -201,6 +202,31 @@ func nativeBatch(t *testing.T, rust, name string, h, ts uint32) {
 	call(utils.AuthContractAddress, "initContractAdmin", field(did))
 	call(utils.GovernanceContractAddress, "getAddressFee", field(b))
 	call(utils.GovernanceContractAddress, "getAuthorizeInfo", field(b, hex.EncodeToString(pk)))
+	var recovery common.Address
+	recovery[19] = 1
+	recoveryKey, err := ethcrypto.ToECDSA(ethcrypto.Keccak256([]byte("offline precompile fixture")))
+	require.NoError(t, err)
+	digest := ethcrypto.Keccak256([]byte("ontology native bridge test"))
+	sig, err := ethcrypto.Sign(digest, recoveryKey)
+	require.NoError(t, err)
+	input := make([]byte, 128)
+	copy(input, digest)
+	input[63] = 27 + sig[64]
+	copy(input[64:], sig[:64])
+	recoverAddress := func(data []byte) {
+		call(utils.SystemContractAddress, "evmInvoke", field(a, recovery, data))
+		require.Equal(t, fmt.Sprintf("%024x%x", 0, ethcrypto.PubkeyToAddress(recoveryKey.PublicKey).Bytes()), results[len(results)-1])
+	}
+	recoverAddress(input)
+	complement := new(big.Int).Sub(ethcrypto.S256().Params().N, new(big.Int).SetBytes(sig[32:64]))
+	complement.FillBytes(input[96:])
+	input[63] = 27 + (sig[64] ^ 1)
+	recoverAddress(append(input, 0xff))
+	input[32] = 1
+	call(utils.SystemContractAddress, "evmInvoke", field(a, recovery, input))
+	input[32], input[63] = 0, 0
+	call(utils.SystemContractAddress, "evmInvoke", field(a, recovery, input))
+	call(utils.SystemContractAddress, "evmInvoke", field(a, recovery, digest))
 	for i := byte(2); i <= 4; i++ {
 		var addr common.Address
 		addr[19] = i
@@ -319,7 +345,7 @@ func nativeBatch(t *testing.T, rust, name string, h, ts uint32) {
 	// A later failed call discards this entire isolated batch.
 	bad := field(1, b, a, 1000)
 	svc := &native.NativeService{Height: h, Time: ts, Tx: tx, ContextRef: sc, CacheDB: cache, ServiceMap: map[string]native.Handler{}}
-	_, err := svc.NativeCall(ont, "transfer", bad)
+	_, err = svc.NativeCall(ont, "transfer", bad)
 	require.Error(t, err)
 	request["calls"] = append(batch, map[string]string{"contract": hex.EncodeToString(ont[:]), "method": "transfer", "args": hex.EncodeToString(bad)})
 	out, err = run()

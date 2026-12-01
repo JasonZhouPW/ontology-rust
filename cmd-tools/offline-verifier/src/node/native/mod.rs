@@ -1,9 +1,11 @@
+mod auth;
+pub(in crate::node) mod block;
 mod header_sync;
 mod identity;
 mod registry;
 mod services;
 pub(crate) mod staking;
-mod token;
+pub(in crate::node) mod token;
 
 use super::NodeResult;
 use crate::{network, Reader};
@@ -11,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Address = [u8; 20];
-type Storage = BTreeMap<Vec<u8>, Vec<u8>>;
+pub(in crate::node) type Storage = BTreeMap<Vec<u8>, Vec<u8>>;
 pub(super) fn address(id: u8) -> Address {
     let mut a = [0; 20];
     a[19] = id;
@@ -90,6 +92,9 @@ fn value(raw: &[u8]) -> NodeResult<(u8, &[u8])> {
     let ver = r.byte()?;
     Ok((ver, r.blob()?))
 }
+pub(in crate::node) fn storage_value(raw: &[u8]) -> NodeResult<&[u8]> {
+    Ok(value(raw)?.1)
+}
 fn stored<'a>(s: &'a Storage, key: &[u8]) -> NodeResult<Option<&'a [u8]>> {
     s.get(key).map(|v| value(v).map(|(_, b)| b)).transpose()
 }
@@ -153,6 +158,12 @@ fn invoke(
     match id {
         3 if matches!(method, "regIDWithPublicKey" | "getKeyState" | "addProof") => {
             identity::invoke(s, c, method, &mut r)
+        }
+        6 if matches!(method, "assignFuncsToRole" | "assignOntIDsToRole") => {
+            let assignment = auth::Assignment::decode(method, &mut r)?;
+            let (answer, delta) = assignment.apply(s, c)?;
+            s.extend(delta);
+            Ok(vec![u8::from(answer)])
         }
         8 => header_sync::invoke(s, c, method, &mut r),
         1 | 2 => token::invoke(s, c, id, method, &mut r),
@@ -273,17 +284,40 @@ fn genesis_snapshot() -> NodeResult<&'static Storage> {
         .map_err(|e| e.clone().into())
 }
 
-pub(super) fn genesis_balances(owner: Address, v2: bool) -> NodeResult<(u128, u128)> {
-    token::balances(genesis_snapshot()?, &owner, v2)
-}
-
-pub(super) fn genesis_allowance(id: u8, from: Address, to: Address, v2: bool) -> NodeResult<u128> {
-    token::allowance_amount(genesis_snapshot()?, id, &from, &to, v2)
-}
-
-pub(super) fn genesis_grant(owner: Address) -> NodeResult<u128> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    token::grant(genesis_snapshot()?, &owner, now.as_secs())
+/// Read only the rows addressed by this native call, at one committed height.
+pub(super) fn ledger_query(
+    store: &super::store::Store,
+    contract: Address,
+    method: &str,
+    args: &[u8],
+) -> NodeResult<Vec<u8>> {
+    let id = id(contract)?;
+    let mut r = Reader { rest: args };
+    let keys = match (id, method) {
+        (1 | 2, "balanceOf" | "balanceOfV2") => vec![token::account(id, &read_addr(&mut r)?)],
+        (1 | 2, "allowance" | "allowanceV2") => {
+            vec![token::allowance(
+                id,
+                &read_addr(&mut r)?,
+                &read_addr(&mut r)?,
+            )]
+        }
+        (2, "totalSupply" | "totalSupplyV2") => vec![key(2, &[b"totalSupply"])],
+        (3, "getKeyState") => {
+            let did = r.blob()?;
+            let n = u8::try_from(did.len())?;
+            vec![key(3, &[&[n], did]), key(3, &[&[n], did, &[1]])]
+        }
+        _ => {
+            let (height, time) = store.context()?;
+            return query(contract, method, args, height, time);
+        }
+    };
+    let (height, mut state) = store
+        .native_snapshot(keys)?
+        .ok_or("native state unavailable at ledger tip")?;
+    // These getters read balances and keys independently of the block time.
+    invoke(&mut state, &mut query_context(height, 0), id, method, args)
 }
 
 /// Metadata reads can run against a verified header without a contract state snapshot.
@@ -333,7 +367,7 @@ fn genesis_storage(c: &mut Context) -> NodeResult<Storage> {
     let raw = c.network.genesis;
     let block = crate::verify_block(raw)?;
     let mut state = Storage::new();
-    for (i, id) in [(6, 1), (7, 2), (8, 4)] {
+    for (i, id) in [(6, 1), (7, 2), (8, 4), (9, 7)] {
         let (_, range) = block
             .transactions
             .get(i)
@@ -359,15 +393,25 @@ fn genesis_storage(c: &mut Context) -> NodeResult<Storage> {
         } else {
             crate::witness::push(&mut code)?
         };
-        if crate::witness::push(&mut code)? != b"init"
+        let method: &[u8] = if id == 7 { b"initConfig" } else { b"init" };
+        if crate::witness::push(&mut code)? != method
             || crate::witness::push(&mut code)? != address(id)
             || code.rest != b"\x00\x68\x16Ontology.Native.Invoke"
         {
             return Err("unexpected genesis initialization script".into());
         }
         let mut args = Vec::new();
-        varbytes(&mut args, bytes);
-        invoke(&mut state, c, id, "init", &args)?;
+        if id == 7 {
+            let mut config = Reader { rest: bytes };
+            config.take(9 * 4)?;
+            varbytes(&mut args, config.blob()?);
+            c.caller = Some(address(7));
+            invoke(&mut state, c, 6, "initContractAdmin", &args)?;
+            c.caller = None;
+        } else {
+            varbytes(&mut args, bytes);
+            invoke(&mut state, c, id, "init", &args)?;
+        }
     }
     Ok(state)
 }

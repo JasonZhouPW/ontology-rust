@@ -111,8 +111,7 @@ pub fn run(args: &[OsString]) -> NodeResult<()> {
             {
                 store.governance_state()?.read_abi(method, &input)?
             } else {
-                let (height, time) = store.context()?;
-                native::query(addr, method, &input, height, time)?
+                native::ledger_query(&store, addr, method, &input)?
             };
             println!("{}", hex::encode(output));
         }

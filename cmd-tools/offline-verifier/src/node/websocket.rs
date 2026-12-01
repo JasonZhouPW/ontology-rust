@@ -55,6 +55,17 @@ fn send(ws: &mut WebSocket<TcpStream>, value: Value) -> NodeResult<()> {
     ws.send(Message::Text(value.to_string().into()))?;
     Ok(())
 }
+fn event_matches(filters: &Value, receipt: &Value) -> bool {
+    let Some(filters) = filters.as_array().filter(|v| !v.is_empty()) else {
+        return true;
+    };
+    receipt["Notify"].as_array().is_some_and(|events| {
+        events
+            .iter()
+            .any(|event| filters.contains(&event["ContractAddress"]))
+    })
+}
+
 fn session(
     client: TcpStream,
     mut store: Store,
@@ -121,7 +132,8 @@ fn session(
         // Snapshot the tip before applying subscription changes. Deliver pending
         // notifications under the subscription which was active at commit time.
         let tip = store.tip()?.0;
-        if sub["SubscribeRawBlock"] == true
+        if sub["SubscribeEvent"] == true
+            || sub["SubscribeRawBlock"] == true
             || sub["SubscribeJsonBlock"] == true
             || sub["SubscribeBlockTxHashs"] == true
         {
@@ -131,6 +143,31 @@ fn session(
             }
             while height < tip {
                 height += 1;
+                if sub["SubscribeEvent"] == true {
+                    if let Some(receipts) = store.receipts_at(height)? {
+                        for receipt in receipts {
+                            if event_matches(&sub["ContractsFilter"], &receipt) {
+                                send(&mut ws, Reply(0, receipt).rest("Notify"))?;
+                            }
+                        }
+                    } else {
+                        send(
+                            &mut ws,
+                            Reply(45001, json!("receipts unavailable")).rest("Notify"),
+                        )?;
+                        sub["SubscribeEvent"] = false.into();
+                    }
+                }
+                if ![
+                    "SubscribeRawBlock",
+                    "SubscribeJsonBlock",
+                    "SubscribeBlockTxHashs",
+                ]
+                .iter()
+                .any(|&flag| sub[flag] == true)
+                {
+                    continue;
+                }
                 let raw = store.block(height)?.ok_or("missing committed block")?;
                 for (flag, action) in [
                     ("SubscribeRawBlock", "sendrawblock"),
@@ -159,11 +196,14 @@ fn session(
         let mut reply = match action {
             "heartbeat" => Reply(0, sub.clone()).rest(action),
             "getsessioncount" => Reply(0, json!(count.load(Ordering::Relaxed))).rest(action),
-            "subscribe" if req["SubscribeEvent"] == true => {
-                Reply(42002, json!("execution events unavailable")).rest(action)
+            "subscribe"
+                if req["SubscribeEvent"] == true && store.covered_native_tip()?.is_none() =>
+            {
+                Reply(45001, json!("execution events unavailable")).rest(action)
             }
             "subscribe" => {
                 for key in [
+                    "SubscribeEvent",
                     "SubscribeJsonBlock",
                     "SubscribeRawBlock",
                     "SubscribeBlockTxHashs",

@@ -1,3 +1,4 @@
+mod execution;
 mod proofs;
 mod stakes;
 use super::{vbft, NodeResult};
@@ -136,7 +137,7 @@ impl Store {
             && r.list_multimap_tables()?.next().is_none())
         {
             let schema = meta(&r.open_table(META)?, "schema")?;
-            if !(1..=5).contains(&schema) {
+            if !(1..=6).contains(&schema) {
                 return Err("unsupported Ontology ledger schema".into());
             }
             let network_id = if schema < 4 {
@@ -154,7 +155,7 @@ impl Store {
             r.open_table(INDEX)?;
             r.open_table(POOL)?;
             r.open_table(CONFIG)?;
-            if schema < 5 {
+            if schema < 6 {
                 drop(r);
                 let w = store.write()?;
                 let mut m = w.open_table(META)?;
@@ -179,14 +180,18 @@ impl Store {
                 if previous < 5 {
                     Self::index_existing_pool(&w, &mut m)?;
                     m.insert("network", network_id)?;
-                    m.insert("schema", 5)?;
                 }
                 drop(m);
+                if previous < 6 {
+                    execution::upgrade(&w)?;
+                    w.open_table(META)?.insert("schema", 6)?;
+                }
                 w.commit()?;
             } else {
                 r.open_table(NONCES)?;
                 r.open_table(HEIGHTS)?;
                 r.open_table(proofs::NODES)?;
+                execution::check_tip(&r, h)?;
             }
         }
         Ok(store)
@@ -293,7 +298,7 @@ impl Store {
         {
             let mut m = w.open_table(META)?;
             for (k, v) in [
-                ("schema", 5),
+                ("schema", 6),
                 ("network", crate::network().id),
                 ("revision", 0),
                 ("pool_seq", 0),
@@ -301,6 +306,10 @@ impl Store {
             ] {
                 m.insert(k, v)?;
             }
+        }
+        execution::tables(&w)?;
+        if height == 0 && execution::genesis(raw) {
+            execution::persist(&w, 0, super::native::block::initial()?)?;
         }
         w.open_table(POOL)?;
         w.open_table(NONCES)?;
@@ -559,6 +568,7 @@ impl Store {
                 } else {
                     None
                 };
+            let native_writes = execution::prepare(&r, &block, &raw)?;
             let mut expired = Vec::new();
             let transition = block.height.checked_add(1) == Some(crate::network().extra_signers);
             let seq = meta(&m, "pool_seq")?;
@@ -579,6 +589,9 @@ impl Store {
                 continue;
             }
             drop(m);
+            if let Some(changes) = native_writes {
+                execution::persist(&w, block.height, changes)?;
+            }
             if let Some(bytes) = stake_write {
                 stakes::write(&w, &bytes)?;
             }
@@ -802,28 +815,24 @@ impl Store {
             .get(&key(id)?)?
             .map(|v| v.value().0))
     }
-    // Empty successors have no token writes. Check both indexes in one snapshot.
-    pub(super) fn genesis_token_height(&self) -> NodeResult<Option<u32>> {
+    pub(super) fn covered_native_tip(&self) -> NodeResult<Option<u32>> {
         let read = self.0.begin_read()?;
-        let hashes = read.open_table(HASHES)?;
-        let genesis = key(crate::network().genesis_hash)?;
-        if hashes.get(0)?.is_none_or(|h| h.value() != &genesis)
-            || read.open_table(INDEX)?.len()? != 10
-        {
-            return Ok(None);
-        }
-        Ok(Some(head(&read)?.0))
+        let height = head(&read)?.0;
+        Ok(execution::cursor(&read)?.filter(|h| *h == height))
     }
     pub fn token_balances(
         &self,
         owner: [u8; 20],
         v2: bool,
     ) -> NodeResult<Option<(u32, u128, u128)>> {
-        let Some(height) = self.genesis_token_height()? else {
+        use super::native::token;
+        let Some((h, state)) =
+            self.native_snapshot([token::account(1, &owner), token::account(2, &owner)])?
+        else {
             return Ok(None);
         };
-        let (ont, ong) = super::native::genesis_balances(owner, v2)?;
-        Ok(Some((height, ont, ong)))
+        let (ont, ong) = token::balances(&state, &owner, v2)?;
+        Ok(Some((h, ont, ong)))
     }
     pub fn gas_price(&self) -> NodeResult<Option<(u64, u32)>> {
         let read = self.0.begin_read()?;
@@ -887,7 +896,8 @@ impl Store {
         let read = self.0.begin_read()?;
         let (height, hash) = head(&read)?;
         Ok(serde_json::json!({"height":height,"hash":display(hash),
-            "executed_height":serde_json::Value::Null,
+            "executed_height":serde_json::Value::Null,"native_state_height":execution::cursor(&read)?,
+            "native_write_set_hash":execution::change(&read)?.map(display),
             "anchor_height":read.open_table(HASHES)?.first()?.ok_or("empty ledger")?.0.value(),
             "vbft_config_height":active(&read,"active")?.map(|c|c.0)}))
     }
@@ -919,6 +929,7 @@ impl Store {
             None => None,
         };
         let mut parent: Option<(u32, Hash, Vec<u8>)> = None;
+        let mut native = execution::Replay::default();
         let mut tx_count = 0u64;
         for entry in blocks.iter()? {
             let (k, b) = entry?;
@@ -965,6 +976,7 @@ impl Store {
                 return Err("incorrect genesis committee".into());
             }
             let mut ids = Vec::new();
+            native.observe(&block, raw)?;
             let mut ranges = Vec::new();
             for (tx, range) in &block.transactions {
                 let location = (h, u32::try_from(range.start)?, u32::try_from(range.len())?);
@@ -979,6 +991,10 @@ impl Store {
             tx_count += block.transactions.len() as u64;
             if let Some(out) = output.as_mut() {
                 let mut row = serde_json::json!({"height":h,"hash":display(block.hash),"raw":STANDARD.encode(raw),"txs":ids,"ranges":ranges});
+                if let Some(hash) = native.change_at(h) {
+                    row["native_write_set_hash"] = display(hash).into();
+                    row["native_receipts"] = serde_json::to_value(native.block_receipts(&block)?)?;
+                }
                 if h == tip {
                     if let Some((ch, s)) = &cfg {
                         row["ActiveConfig"] = serde_json::from_str(s)?;
@@ -990,6 +1006,7 @@ impl Store {
             }
             parent = Some((h, block.hash, raw.to_vec()));
         }
+        native.check(&read)?;
         if blocks.len()? != heights.len()?
             || blocks.len()? != hashes.len()?
             || tx_count != index.len()?

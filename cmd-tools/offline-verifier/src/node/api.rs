@@ -19,6 +19,7 @@ fn desc(code: u32) -> &'static str {
         43001 => "INVALID TRANSACTION",
         44001 => "UNKNOWN TRANSACTION",
         44003 => "UNKNOWN BLOCK",
+        44004 => "UNKNOWN CONTRACT",
         47001 => "SMARTCODE EXEC ERROR",
         _ => "INTERNAL ERROR",
     }
@@ -31,17 +32,8 @@ impl Reply {
 pub(super) fn valid_id(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|v| v.is_ascii_hexdigit())
 }
-fn token_amount(
-    store: &Store,
-    read: impl FnOnce() -> NodeResult<u128>,
-) -> NodeResult<Option<Reply>> {
-    if store.genesis_token_height()?.is_none() {
-        return Ok(Some(Reply(
-            45001,
-            json!("token execution state unavailable"),
-        )));
-    }
-    Ok(Some(Reply(0, json!(read()?.to_string()))))
+fn unavailable() -> Option<Reply> {
+    Some(Reply(45001, json!("token execution state unavailable")))
 }
 
 pub(super) fn query(
@@ -50,6 +42,7 @@ pub(super) fn query(
     method: &str,
     args: &[Value],
 ) -> NodeResult<Option<Reply>> {
+    use super::native::token;
     let first = args.first().unwrap_or(&Value::Null);
     let invalid = || {
         Reply(
@@ -124,6 +117,58 @@ pub(super) fn query(
             };
             json!(h)
         }
+        "getcontractstate" => {
+            let Some(addr) = first.as_str().and_then(projection::client_address) else {
+                return Ok(Some(invalid()));
+            };
+            if store.covered_native_tip()?.is_none() {
+                return Ok(Some(Reply(45001, json!("contract registry unavailable"))));
+            }
+            let Some(deploy) = projection::genesis_contract(addr, verbose == Some(1))? else {
+                return Ok(Some(Reply(44004, json!("UNKNOWN CONTRACT"))));
+            };
+            if verbose.is_none() {
+                return Ok(Some(invalid()));
+            }
+            deploy
+        }
+        "getstorage" => {
+            if args.len() < 2 {
+                return Ok(Some(Reply(42002, Value::Null)));
+            }
+            let contract = first.as_str().and_then(projection::client_address);
+            let k = args[1].as_str().and_then(|s| hex::decode(s).ok());
+            let (Some(contract), Some(k)) = (contract, k) else {
+                return Ok(Some(Reply(42002, json!(""))));
+            };
+            if ![1, 2, 3, 6]
+                .into_iter()
+                .any(|id| super::native::address(id) == contract)
+            {
+                return Ok(Some(Reply(45001, json!("contract storage unavailable"))));
+            }
+            match store.native_storage(contract, &k)? {
+                Some(v) => json!(v.map(hex::encode)),
+                None => return Ok(Some(Reply(45001, json!("contract storage unavailable")))),
+            }
+        }
+        "getsmartcodeevent" => {
+            if let Some(id) = id {
+                match store.native_receipt(id)? {
+                    Some(event) => event,
+                    None if store.tx_height(id)?.is_none() => Value::Null,
+                    None => return Ok(Some(Reply(45001, json!("receipt unavailable")))),
+                }
+            } else if let Some(h) = height {
+                match store.receipts_at(h)? {
+                    Some(events) => json!(events),
+                    None if store.block_hash(h)?.is_none() => Value::Null,
+                    None => return Ok(Some(Reply(45001, json!("receipts unavailable")))),
+                }
+            } else {
+                return Ok(Some(invalid()));
+            }
+        }
         "getallowance" | "getallowancev2" => {
             let address = |i: usize| args.get(i)?.as_str().and_then(projection::client_address);
             let (Some(asset), Some(from), Some(to)) = (first.as_str(), address(1), address(2))
@@ -137,21 +182,39 @@ pub(super) fn query(
             } else {
                 return Ok(Some(Reply(42002, json!(""))));
             };
-            return token_amount(store, || {
-                super::native::genesis_allowance(id, from, to, method == "getallowancev2")
-            });
+            let Some((_, state)) = store.native_snapshot([token::allowance(id, &from, &to)])?
+            else {
+                return Ok(unavailable());
+            };
+            json!(
+                token::allowance_amount(&state, id, &from, &to, method == "getallowancev2")?
+                    .to_string()
+            )
         }
         "getunboundong" | "getgrantong" => {
             let Some(owner) = first.as_str().and_then(projection::client_address) else {
                 return Ok(Some(Reply(42002, json!(""))));
             };
-            return token_amount(store, || {
-                if method == "getgrantong" {
-                    super::native::genesis_grant(owner)
-                } else {
-                    super::native::genesis_allowance(2, super::native::address(1), owner, false)
-                }
-            });
+            let reserve = super::native::address(1);
+            let value = if method == "getgrantong" {
+                let Some((_, s)) = store
+                    .native_snapshot([token::account(1, &owner), token::offset_key(&owner)])?
+                else {
+                    return Ok(unavailable());
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs();
+                token::grant(&s, &owner, now)?
+            } else {
+                let Some((_, s)) =
+                    store.native_snapshot([token::allowance(2, &reserve, &owner)])?
+                else {
+                    return Ok(unavailable());
+                };
+                token::allowance_amount(&s, 2, &reserve, &owner, false)?
+            };
+            json!(value.to_string())
         }
         "getbalancesv2" => {
             if args.is_empty() || args.len() > 1024 {
@@ -167,7 +230,10 @@ pub(super) fn query(
                 };
                 owners.push((addr, owner));
             }
-            let Some(height) = store.genesis_token_height()? else {
+            let keys = owners
+                .iter()
+                .flat_map(|(_, owner)| [token::account(1, owner), token::account(2, owner)]);
+            let Some((height, state)) = store.native_snapshot(keys)? else {
                 return Ok(Some(Reply(
                     45001,
                     json!("token execution state unavailable"),
@@ -175,7 +241,7 @@ pub(super) fn query(
             };
             let mut rows = Vec::with_capacity(owners.len());
             for (addr, owner) in owners {
-                let (ont, ong) = super::native::genesis_balances(owner, true)?;
+                let (ont, ong) = token::balances(&state, &owner, true)?;
                 rows.push(json!({"addr":addr,"ont":ont.to_string(),"ong":ong.to_string()}));
             }
             json!({"height":height.to_string(),"native_tokens":rows})
@@ -323,6 +389,13 @@ const ROUTES: &[(&str, &str)] = &[
     ("allowancev2/:asset/:from/:to", "getallowancev2"),
     ("unboundong/:addr", "getunboundong"),
     ("grantong/:addr", "getgrantong"),
+    ("storage/:hash/:key", "getstorage"),
+    ("contract/:hash", "getcontract"),
+    (
+        "smartcode/event/transactions/:height",
+        "getsmartcodeeventbyheight",
+    ),
+    ("smartcode/event/txhash/:hash", "getsmartcodeeventbyhash"),
     ("gasprice", "getgasprice"),
     ("merkleproof/:hash", "getmerkleproof"),
     ("version", "getversion"),
@@ -357,6 +430,10 @@ pub(super) fn rest(store: &Store, peers: PeerStatus, url: &str) -> NodeResult<Op
                     _ => "To",
                 };
                 req[field] = json!(value);
+                true
+            }
+            (":key", Some(k)) => {
+                req["Key"] = json!(k);
                 true
             }
             (":hash", Some(id)) => {
@@ -415,15 +492,31 @@ pub(super) fn rest_action(
             action,
             vec![req["Asset"].clone(), req["From"].clone(), req["To"].clone()],
         ),
+        "getcontract" => (
+            "getcontractstate",
+            vec![id.clone(), json!(u8::from(req["Raw"] != "1"))],
+        ),
+        "getstorage" => (action, vec![id.clone(), req["Key"].clone()]),
+        "getsmartcodeeventbyheight" => ("getsmartcodeevent", vec![json!(height)]),
+        "getsmartcodeeventbyhash" => ("getsmartcodeevent", vec![id.clone()]),
         "gettransaction" => ("getrawtransaction", vec![id.clone(), verbose]),
         _ => (action, vec![]),
     };
     let Some(mut reply) = query(store, peers, method, &args)? else {
         return Ok(None);
     };
+    if reply.1.is_null()
+        && matches!(
+            action,
+            "getstorage" | "getsmartcodeeventbyheight" | "getsmartcodeeventbyhash"
+        )
+    {
+        reply.1 = json!("");
+    }
     if reply.0 != 0 {
         reply.1 = json!("");
         match action {
+            "getcontract" if reply.0 == 44004 => reply.0 = 45001,
             "getblockbyheight" if !args[0].is_null() => reply.0 = 44003,
             "getblockbyhash" if reply.0 == 44003 => reply.1 = Value::Null,
             "getblockheightbytxhash" if args[0].as_str().is_some_and(valid_id) => reply.0 = 45001,

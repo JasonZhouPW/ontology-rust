@@ -1,4 +1,30 @@
 use super::*;
+// Track physical writes, including equal-value rewrites and deletes. Go hashes
+// the write set, so comparing two balance snapshots alone loses information.
+struct TokenCache<'a> {
+    state: &'a mut Storage,
+    touched: Option<&'a mut BTreeSet<Vec<u8>>>,
+}
+impl std::ops::Deref for TokenCache<'_> {
+    type Target = Storage;
+    fn deref(&self) -> &Storage {
+        self.state
+    }
+}
+impl TokenCache<'_> {
+    fn insert(&mut self, k: Vec<u8>, v: Vec<u8>) {
+        if let Some(keys) = &mut self.touched {
+            keys.insert(k.clone());
+        }
+        self.state.insert(k, v);
+    }
+    fn remove(&mut self, k: &[u8]) {
+        if let Some(keys) = &mut self.touched {
+            keys.insert(k.to_vec());
+        }
+        self.state.remove(k);
+    }
+}
 const SCALE: u128 = 1_000_000_000;
 const ONT: u8 = 1;
 const ONG: u8 = 2;
@@ -14,10 +40,10 @@ fn supply(id: u8) -> u128 {
         SCALE * SCALE * SCALE
     }
 }
-fn account(id: u8, a: &Address) -> Vec<u8> {
+pub(in crate::node) fn account(id: u8, a: &Address) -> Vec<u8> {
     key(id, &[a])
 }
-fn allowance(id: u8, from: &Address, to: &Address) -> Vec<u8> {
+pub(in crate::node) fn allowance(id: u8, from: &Address, to: &Address) -> Vec<u8> {
     key(id, &[from, to])
 }
 fn decode_balance(raw: &[u8]) -> NodeResult<u128> {
@@ -31,14 +57,18 @@ fn decode_balance(raw: &[u8]) -> NodeResult<u128> {
 fn balance(s: &Storage, k: &[u8]) -> NodeResult<u128> {
     s.get(k).map(|b| decode_balance(b)).unwrap_or(Ok(0))
 }
-pub(super) fn balances(s: &Storage, owner: &Address, v2: bool) -> NodeResult<(u128, u128)> {
+pub(in crate::node) fn balances(
+    s: &Storage,
+    owner: &Address,
+    v2: bool,
+) -> NodeResult<(u128, u128)> {
     let unit = if v2 { 1 } else { SCALE };
     Ok((
         balance(s, &account(ONT, owner))? / unit,
         balance(s, &account(ONG, owner))? / unit,
     ))
 }
-pub(super) fn allowance_amount(
+pub(in crate::node) fn allowance_amount(
     s: &Storage,
     id: u8,
     from: &Address,
@@ -48,7 +78,7 @@ pub(super) fn allowance_amount(
     let amount = balance(s, &allowance(id, from, to))?;
     Ok(if v2 { amount } else { amount / SCALE })
 }
-fn put(s: &mut Storage, k: Vec<u8>, n: u128) -> NodeResult<()> {
+fn put(s: &mut TokenCache, k: Vec<u8>, n: u128) -> NodeResult<()> {
     let raw = if n.is_multiple_of(SCALE) {
         item(0, &u64::try_from(n / SCALE)?.to_le_bytes())
     } else {
@@ -57,7 +87,7 @@ fn put(s: &mut Storage, k: Vec<u8>, n: u128) -> NodeResult<()> {
     s.insert(k, raw);
     Ok(())
 }
-fn debit(s: &mut Storage, k: Vec<u8>, amount: u128) -> NodeResult<u128> {
+fn debit(s: &mut TokenCache, k: Vec<u8>, amount: u128) -> NodeResult<u128> {
     let old = balance(s, &k)?;
     let new = old
         .checked_sub(amount)
@@ -83,7 +113,7 @@ fn notify(c: &mut Context, id: u8, from: &Address, to: &Address, n: u128) -> Nod
     Ok(())
 }
 fn move_funds(
-    s: &mut Storage,
+    s: &mut TokenCache,
     id: u8,
     from: &Address,
     to: &Address,
@@ -118,18 +148,22 @@ fn offset(s: &Storage, key: &[u8]) -> NodeResult<u32> {
         .unwrap_or(0))
 }
 
-pub(super) fn grant(s: &Storage, owner: &Address, now: u64) -> NodeResult<u128> {
+pub(in crate::node) fn offset_key(owner: &Address) -> Vec<u8> {
+    key(ONT, &[b"unboundTimeOffset", owner])
+}
+
+pub(in crate::node) fn grant(s: &Storage, owner: &Address, now: u64) -> NodeResult<u128> {
     let cutoff = crate::network().holder_deadline;
     let end = now.min(u64::from(cutoff)) as u32;
     holder_accrual(
         balance(s, &account(ONT, owner))? / SCALE,
-        offset(s, &key(ONT, &[b"unboundTimeOffset", owner]))?,
+        offset(s, &offset_key(owner))?,
         end.saturating_sub(GENESIS),
         cutoff - GENESIS,
     )
 }
 
-fn unbind(s: &mut Storage, c: &mut Context, holder: Option<(&Address, u128)>) -> NodeResult<()> {
+fn unbind(s: &mut TokenCache, c: &mut Context, holder: Option<(&Address, u128)>) -> NodeResult<()> {
     let Some(end) = c.time.checked_sub(GENESIS).filter(|&x| x > 0) else {
         return Ok(());
     };
@@ -203,7 +237,7 @@ fn unsigned_magnitude(b: &[u8]) -> NodeResult<u128> {
     Ok(u128::from_le_bytes(out))
 }
 fn transfer(
-    s: &mut Storage,
+    s: &mut TokenCache,
     c: &mut Context,
     id: u8,
     from: &Address,
@@ -217,8 +251,8 @@ fn transfer(
     }
     notify(c, id, from, to, n)
 }
-pub(super) fn invoke(
-    s: &mut Storage,
+fn run(
+    s: &mut TokenCache,
     c: &mut Context,
     id: u8,
     method: &str,
@@ -356,13 +390,103 @@ pub(super) fn invoke(
     Ok(vec![1])
 }
 
+pub(super) fn invoke(
+    s: &mut Storage,
+    c: &mut Context,
+    id: u8,
+    method: &str,
+    r: &mut Reader,
+) -> NodeResult<Vec<u8>> {
+    run(
+        &mut TokenCache {
+            state: s,
+            touched: None,
+        },
+        c,
+        id,
+        method,
+        r,
+    )
+}
+
+pub(super) fn transfer_keys(id: u8, method: &str, args: &[u8]) -> NodeResult<BTreeSet<Vec<u8>>> {
+    let mut r = Reader { rest: args };
+    let mut keys = BTreeSet::new();
+    let n = if method == "transfer" {
+        number(&mut r)?
+    } else {
+        1
+    };
+    for _ in 0..n {
+        let sender = if method == "transferFrom" {
+            Some(read_addr(&mut r)?)
+        } else {
+            None
+        };
+        let from = read_addr(&mut r)?;
+        let to = read_addr(&mut r)?;
+        if let Some(sender) = sender {
+            keys.insert(allowance(id, &from, &sender));
+        }
+        r.blob()?;
+        for a in [from, to] {
+            keys.insert(account(id, &a));
+            if id == ONT {
+                keys.insert(key(ONT, &[b"unboundTimeOffset", &a]));
+                keys.insert(allowance(ONG, &address(ONT), &a));
+                keys.insert(account(ONG, &address(ONT)));
+                keys.insert(account(ONG, &a));
+            }
+        }
+    }
+    if !r.rest.is_empty() {
+        return Err("trailing transfer args".into());
+    }
+    Ok(keys)
+}
+
+pub(super) fn transfer_changes(
+    mut state: Storage,
+    c: &mut Context,
+    id: u8,
+    method: &str,
+    args: &[u8],
+) -> NodeResult<Storage> {
+    let mut keys = BTreeSet::new();
+    run(
+        &mut TokenCache {
+            state: &mut state,
+            touched: Some(&mut keys),
+        },
+        c,
+        id,
+        method,
+        &mut Reader { rest: args },
+    )?;
+    // Empty raw values are Go's deletion markers. A serialized StorageItem is nonempty.
+    Ok(keys
+        .into_iter()
+        .map(|k| {
+            let raw = state.remove(&k).unwrap_or_default();
+            (k, raw)
+        })
+        .collect())
+}
+
 pub(super) fn normalize_ong(s: &mut Storage, addr: &Address) -> NodeResult<()> {
     let k = account(ONG, addr);
     let n = balance(s, &k)?;
     if n == 0 {
         s.remove(&k);
     } else {
-        put(s, k, n)?;
+        put(
+            &mut TokenCache {
+                state: s,
+                touched: None,
+            },
+            k,
+            n,
+        )?;
     }
     Ok(())
 }
@@ -377,7 +501,15 @@ mod tests {
         let cutoff = crate::network().holder_deadline;
         let start = cutoff - GENESIS - 2;
         let mut storage = Storage::new();
-        put(&mut storage, account(ONT, &owner), 7 * SCALE + SCALE - 1).unwrap();
+        put(
+            &mut TokenCache {
+                state: &mut storage,
+                touched: None,
+            },
+            account(ONT, &owner),
+            7 * SCALE + SCALE - 1,
+        )
+        .unwrap();
         storage.insert(
             key(ONT, &[b"unboundTimeOffset", &owner]),
             item(0, &start.to_le_bytes()),

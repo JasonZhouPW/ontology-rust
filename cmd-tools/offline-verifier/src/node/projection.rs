@@ -69,6 +69,32 @@ pub(super) fn client_address(text: &str) -> Option<[u8; 20]> {
     Some(address)
 }
 
+// Supported native calls leave the pinned genesis deployment registry intact.
+// Go accepts either a native alias or the hash of its genesis deployment code.
+pub(super) fn genesis_contract(addr: [u8; 20], verbose: bool) -> Result<Option<Value>> {
+    let (mut r, n) = block_transactions(crate::network().genesis)?;
+    for _ in 0..n {
+        let ParsedTx::Native {
+            tx, payload: raw, ..
+        } = parse_transaction(&mut r, 0)?
+        else {
+            continue;
+        };
+        if tx.kind != 0xd0 {
+            continue;
+        }
+        let code = Reader { rest: raw }.blob()?;
+        let hash: [u8; 20] = ripemd::Ripemd160::digest(sha2::Sha256::digest(code)).into();
+        if code == addr || hash == addr {
+            return Ok(Some(if verbose {
+                payload(0xd0, raw)?
+            } else {
+                json!(hex::encode(raw))
+            }));
+        }
+    }
+    Ok(None)
+}
 fn payload(kind: u8, data: &[u8]) -> Result<Value> {
     let mut r = Reader { rest: data };
     let code = hex::encode(r.blob()?);
