@@ -381,3 +381,44 @@ fn precompile(s: &mut Storage, c: &mut Context, r: &mut Reader) -> NodeResult<Ve
         _ => input.to_vec(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorize_info_looks_up_the_complete_storage_key() {
+        let owner = [0x45; 20];
+        let mut storage = Storage::new();
+        let mut ctx = query_context(0, 0);
+        // Raw historical storage is keyed by peer bytes followed by the fixed-width address.
+        for (peer, balance) in [("ab", 1u64), ("ab00", 2u64)] {
+            let mut record = Vec::new();
+            varbytes(&mut record, peer.as_bytes());
+            record.extend(owner);
+            record.extend(balance.to_le_bytes());
+            record.extend([0; 40]);
+            storage.insert(
+                key(7, &[b"voteInfoPool", &hex::decode(peer).unwrap(), &owner]),
+                item(0, &record),
+            );
+        }
+        for (peer, expected) in [("ab", 1u64), ("ab00", 2u64), ("ab0000", 0u64)] {
+            let mut args = Vec::new();
+            varbytes(&mut args, &owner);
+            varbytes(&mut args, peer.as_bytes());
+            let out = invoke(
+                &mut storage,
+                &mut ctx,
+                7,
+                "getAuthorizeInfo",
+                &mut Reader { rest: &args },
+            )
+            .unwrap();
+            let mut record = Reader { rest: &out };
+            assert_eq!(record.blob().unwrap(), peer.as_bytes());
+            assert_eq!(record.take(20).unwrap(), owner);
+            assert_eq!(record.u64().unwrap(), expected);
+        }
+    }
+}

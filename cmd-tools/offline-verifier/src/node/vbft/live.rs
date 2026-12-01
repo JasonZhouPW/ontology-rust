@@ -4,6 +4,7 @@ use super::{
     round::Round,
     signer::{self, Commit},
 };
+use crate::node::native::varbytes as blob;
 use crate::{
     node::{store::Store, vrf, NodeResult},
     Hash, Reader,
@@ -18,6 +19,17 @@ use std::{
 };
 
 const MAX_MESSAGE: usize = 16 * 1024;
+fn message_limit() -> usize {
+    if crate::network()
+        .governance
+        .as_ref()
+        .is_some_and(|pool| pool.dynamic())
+    {
+        crate::node::native::staking::MAX_STAKE_TX + 1024
+    } else {
+        MAX_MESSAGE
+    }
+}
 const RANK_DELAY: Duration = Duration::from_secs(5);
 
 pub(in crate::node) struct Context {
@@ -160,20 +172,6 @@ pub(in crate::node) fn genesis(
     Ok(raw)
 }
 
-fn blob(out: &mut Vec<u8>, data: &[u8]) {
-    // Local messages and bounded private-genesis payloads fit in a u16.
-    if data.len() < 253 {
-        out.push(data.len() as u8)
-    } else {
-        out.push(253);
-        out.extend(
-            u16::try_from(data.len())
-                .expect("bounded consensus field")
-                .to_le_bytes(),
-        )
-    }
-    out.extend(data);
-}
 fn sign(key: &SigningKey, data: &[u8]) -> Vec<u8> {
     let sig: Signature = key.sign(data);
     sig.to_bytes().to_vec()
@@ -242,7 +240,7 @@ impl State {
         })
     }
     fn receive(&mut self, raw: Arc<[u8]>) -> NodeResult<()> {
-        if self.ctx.paused || raw.len() > MAX_MESSAGE {
+        if self.ctx.paused || raw.len() > message_limit() {
             return Ok(());
         }
         let mut r = Reader { rest: &raw };
@@ -630,7 +628,7 @@ pub(in crate::node) struct Handle {
 }
 impl Handle {
     pub(in crate::node) fn push(&self, data: Vec<u8>) {
-        if data.len() <= MAX_MESSAGE {
+        if data.len() <= message_limit() {
             let _ = self.tx.try_send(data.into());
         }
     }
@@ -644,7 +642,7 @@ pub(in crate::node) fn start(
     key: SigningKey,
 ) -> NodeResult<Handle> {
     let mut state = State::new(store.live_context()?, &key, &journal)?;
-    let (tx, rx) = mpsc::sync_channel(128);
+    let (tx, rx) = mpsc::sync_channel(128 * MAX_MESSAGE / message_limit());
     let outgoing = Arc::new(Mutex::new(Frames::default()));
     let published = outgoing.clone();
     std::thread::Builder::new()

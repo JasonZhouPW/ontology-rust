@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/ontio/ontology/common/config"
+
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +16,8 @@ import (
 	"github.com/ontio/ontology-crypto/keypair"
 	"github.com/ontio/ontology/account"
 	"github.com/ontio/ontology/common"
+	"github.com/ontio/ontology/common/config"
+	"github.com/ontio/ontology/common/constants"
 	vb "github.com/ontio/ontology/consensus/vbft/config"
 	"github.com/ontio/ontology/core/payload"
 	"github.com/ontio/ontology/core/signature"
@@ -69,7 +71,7 @@ func TestRustVBFTChainStake(t *testing.T) {
 		peers.PeerPoolMap[id] = &gov.PeerPoolItem{Index: uint32(i), Address: a.Address, PeerPubkey: id, Status: status, InitPos: v}
 		put(gov.PEER_ATTRIBUTES, keypair.SerializePublicKey(a.PublicKey), common.SerializeToBytes(&gov.PeerAttributes{PeerPubkey: id, MaxAuthorize: 20 * v}))
 	}
-	b, err := json.Marshal(map[string]interface{}{"candidates": candidates, "l": 16, "balances": map[string]uint64{who: 750}})
+	b, err := json.Marshal(map[string]interface{}{"candidates": candidates, "l": 16, "balances": map[string]uint64{who: 1750}})
 	require.NoError(t, err)
 	spec := filepath.Join(dir, "pool.json")
 	require.NoError(t, os.WriteFile(spec, b, 0600))
@@ -77,8 +79,11 @@ func TestRustVBFTChainStake(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, genesis, 0600))
 	parent, info := readVBFT(t, path)
 	cfg := info.NewChainConfig
-	stakeTx := func(method string, nonce, amount uint32, signer *account.Account) string {
-		param := gov.AuthorizeForPeerParam{Address: holder.Address, PeerPubkeyList: []string{keys[4]}, PosList: []uint32{amount}}
+	stakeTx := func(method string, nonce uint32, ids []string, amounts []uint32, signer *account.Account) string {
+		var param interface{} = gov.AuthorizeForPeerParam{Address: holder.Address, PeerPubkeyList: ids, PosList: amounts}
+		if method == "withdraw" {
+			param = gov.WithdrawParam{Address: holder.Address, PeerPubkeyList: ids, WithdrawList: amounts}
+		}
 		code, e := utils.BuildNativeInvokeCode(contract, 0, method, []interface{}{param})
 		require.NoError(t, e)
 		mut := utils.NewInvokeTransaction(code)
@@ -95,14 +100,31 @@ func TestRustVBFTChainStake(t *testing.T) {
 		require.NoError(t, os.WriteFile(name, tx.ToArray(), 0600))
 		return name
 	}
-	deposit := stakeTx("authorizeForPeer", 1, 500, holder)
-	withdraw := stakeTx("unAuthorizeForPeer", 2, 500, holder)
+	batch := []string{keys[4], keys[1]}
+	deposit := stakeTx("authorizeForPeer", 1, batch, []uint32{1000, 500}, holder)
+	revoke := stakeTx("unAuthorizeForPeer", 2, []string{keys[4], keys[1], keys[4]}, []uint32{500, 500, 500}, holder)
+	var ids []string
+	var amounts []uint32
+	for i := 0; i < 1024; i++ {
+		id := keys[4]
+		if i >= 524 {
+			id = keys[1]
+		}
+		ids, amounts = append(ids, id), append(amounts, 1)
+	}
+	partial := stakeTx("withdraw", 6, ids, amounts, holder)
+	rawPartial, err := os.ReadFile(partial)
+	require.NoError(t, err)
+	require.Greater(t, len(rawPartial), 65535)
+	final := stakeTx("withdraw", 7, []string{keys[4]}, []uint32{476}, holder)
+	overdraw := stakeTx("withdraw", 8, []string{keys[1], keys[4]}, []uint32{500, 1001}, holder)
+	again := stakeTx("withdraw", 9, []string{keys[4]}, []uint32{1}, holder)
 	for i, n := range nodes {
 		r.run(t, nil, "init", n.db)
 		r.run(t, nil, "vbft-journal-init", n.db+".votes", keys[i])
 	}
 	before := string(r.run(t, nil, "governance-state", nodes[0].db))
-	for _, bad := range []string{stakeTx("authorizeForPeer", 3, 500, accounts[0]), stakeTx("authorizeForPeer", 4, 1000, holder), stakeTx("authorizeForPeer", 5, 1, holder)} {
+	for _, bad := range []string{stakeTx("authorizeForPeer", 3, batch, []uint32{500, 500}, accounts[0]), stakeTx("authorizeForPeer", 4, []string{keys[1]}, []uint32{2000}, holder), stakeTx("authorizeForPeer", 5, batch, []uint32{500, 1}, holder)} {
 		require.Error(t, r.cmd(nil, "submit", nodes[0].db, bad).Run())
 	}
 	require.Equal(t, before, string(r.run(t, nil, "governance-state", nodes[0].db)))
@@ -127,11 +149,19 @@ func TestRustVBFTChainStake(t *testing.T) {
 	}
 	wait(4)
 	for _, n := range nodes {
-		r.run(t, nil, "submit", n.db, withdraw)
+		r.run(t, nil, "submit", n.db, revoke)
 	}
 	wait(8)
 	nodes[4].stop()
 	nodes[4].start(t, r, accounts[4], seeds[:4]...)
+	wait(12)
+	for _, n := range nodes {
+		r.run(t, nil, "submit", n.db, partial)
+	}
+	wait(16)
+	for _, n := range nodes {
+		r.run(t, nil, "submit", n.db, final)
+	}
 	wait(endHeight)
 	// Seed the Go contract storage once. Every subsequent read uses VM writes.
 	curve := &gov.SplitCurve{Yi: make([]uint32, 101)}
@@ -153,9 +183,10 @@ func TestRustVBFTChainStake(t *testing.T) {
 	view := gov.GovernanceView{View: 1}
 	require.NoError(t, view.Serialize(&buf))
 	put(gov.GOVERNANCE_VIEW, nil, buf.Bytes())
-	for a, v := range map[common.Address]uint64{holder.Address: 750, contract: 1050} {
+	for a, v := range map[common.Address]uint64{holder.Address: 1750, contract: 1050} {
 		cache.Put(ont.GenBalanceKey(nu.OntContractAddress, a), states.NativeTokenBalanceFromInteger(v).MustToStorageItemBytes())
 	}
+	cache.Put(ont.GenBalanceKey(nu.OngContractAddress, nu.OntContractAddress), states.NativeTokenBalanceFromInteger(constants.ONG_TOTAL_SUPPLY).MustToStorageItemBytes())
 	cache.Commit()
 	mirror := filepath.Join(dir, "replay")
 	r.run(t, nil, "init", mirror)
@@ -194,7 +225,7 @@ func TestRustVBFTChainStake(t *testing.T) {
 			require.Equal(t, cfg, current.NewChainConfig)
 			want := []uint32{0, 1, 2, 3}
 			if h == 4 {
-				want = []uint32{4, 0, 1, 2}
+				want = []uint32{4, 1, 0, 2}
 			}
 			var got []uint32
 			for _, p := range cfg.Peers {
@@ -301,26 +332,47 @@ func TestRustVBFTChainStake(t *testing.T) {
 			require.NoError(t, e)
 			require.Equal(t, balance.MustToInteger64(), want)
 		}
-		item, e = nu.GetStorageItem(cache, nu.ConcatKey(contract, gov.AUTHORIZE_INFO_POOL, keypair.SerializePublicKey(accounts[4].PublicKey), holder.Address[:]))
-		require.NoError(t, e)
-		if item != nil {
-			pos := &gov.AuthorizeInfo{}
-			require.NoError(t, pos.Deserialization(common.NewZeroCopySource(item.Value)))
+		for i, id := range keys {
+			item, e := nu.GetStorageItem(cache, nu.ConcatKey(contract, gov.AUTHORIZE_INFO_POOL, keypair.SerializePublicKey(accounts[i].PublicKey), holder.Address[:]))
+			require.NoError(t, e)
+			rp, exists := state.Peers[id].Positions[who]
+			require.Equal(t, item != nil, exists, "stored position at height %d peer %d", h, i)
+			pos := &gov.AuthorizeInfo{PeerPubkey: id, Address: holder.Address}
+			if item != nil {
+				require.NoError(t, pos.Deserialization(common.NewZeroCopySource(item.Value)))
+			}
 			args := common.NewZeroCopySink(nil)
 			nu.EncodeAddress(args, holder.Address)
-			args.WriteString(keys[4])
+			args.WriteString(id)
 			abi := strings.TrimSpace(string(r.run(t, nil, "native-call", mirror, hex.EncodeToString(contract[:]), "getAuthorizeInfo", hex.EncodeToString(args.Bytes()))))
 			require.Equal(t, hex.EncodeToString(common.SerializeToBytes(pos)), abi)
-			rp := state.Peers[keys[4]].Positions[who]
 			require.Equal(t, []uint64{pos.ConsensusPos, pos.CandidatePos, pos.NewPos, pos.WithdrawConsensusPos, pos.WithdrawCandidatePos, pos.WithdrawUnfreezePos}, []uint64{rp.Consensus, rp.Candidate, rp.New, rp.WC, rp.WP, rp.Unfrozen})
+		}
+		if file := map[uint32]string{8: final, 12: overdraw, 20: again}[h]; file != "" {
+			raw, err := os.ReadFile(file)
+			require.NoError(t, err)
+			tx, err := types.TransactionFromRawBytes(raw)
+			require.NoError(t, err)
+			sc := &smartcontract.SmartContract{Gas: tx.GasLimit, CacheDB: storage.NewCacheDB(db), Config: &smartcontract.Config{Height: h + 1, Time: block.Header.Timestamp, Tx: tx}}
+			engine, err := sc.NewExecuteEngine(tx.Payload.(*payload.InvokeCode).Code, types.InvokeNeo)
+			require.NoError(t, err)
+			_, err = engine.Invoke()
+			require.Error(t, err)
+			before := r.run(t, nil, "governance-state", mirror)
+			require.Error(t, r.cmd(nil, "submit", mirror, file).Run())
+			require.Equal(t, before, r.run(t, nil, "governance-state", mirror))
+		}
+		if want, ok := map[uint32]uint64{4: 250, 8: 250, 12: 250, 16: 1274, 20: 1750, 29: 1750}[h]; ok {
+			require.Equal(t, want, state.Balances[who])
+			require.Equal(t, uint64(2800)-want, state.Escrow)
 		}
 		parent, info = block, &current
 	}
-	require.Equal(t, 2, stakeCalls)
+	require.Equal(t, 4, stakeCalls)
 	r.run(t, nil, "check", mirror)
 	for _, n := range nodes {
 		n.stop()
 		r.run(t, nil, "check", n.db)
 	}
-	t.Log("Go NeoVM executed the two signed stake calls and seven commitDpos transactions; stake state and committee matched through height 29")
+	t.Logf("Go and Rust matched 4 signed calls, 3 rejected claims, 7 rotations and 29 heights. The 1024-entry claim used %d bytes.", len(rawPartial))
 }
