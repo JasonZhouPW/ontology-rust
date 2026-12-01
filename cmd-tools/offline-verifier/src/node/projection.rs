@@ -58,6 +58,17 @@ pub(super) fn base58_address(text: &str) -> Option<[u8; 20]> {
     (bytes[0] == 23).then(|| bytes[1..21].try_into().unwrap())
 }
 
+/// Go GetAddress accepts Base58 or the 40-character, reversed display hex.
+pub(super) fn client_address(text: &str) -> Option<[u8; 20]> {
+    if text.len() != 40 {
+        return base58_address(text);
+    }
+    let mut address = [0; 20];
+    hex::decode_to_slice(text, &mut address).ok()?;
+    address.reverse();
+    Some(address)
+}
+
 fn payload(kind: u8, data: &[u8]) -> Result<Value> {
     let mut r = Reader { rest: data };
     let code = hex::encode(r.blob()?);

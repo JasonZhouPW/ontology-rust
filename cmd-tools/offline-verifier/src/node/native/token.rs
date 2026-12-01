@@ -38,6 +38,16 @@ pub(super) fn balances(s: &Storage, owner: &Address, v2: bool) -> NodeResult<(u1
         balance(s, &account(ONG, owner))? / unit,
     ))
 }
+pub(super) fn allowance_amount(
+    s: &Storage,
+    id: u8,
+    from: &Address,
+    to: &Address,
+    v2: bool,
+) -> NodeResult<u128> {
+    let amount = balance(s, &allowance(id, from, to))?;
+    Ok(if v2 { amount } else { amount / SCALE })
+}
 fn put(s: &mut Storage, k: Vec<u8>, n: u128) -> NodeResult<()> {
     let raw = if n.is_multiple_of(SCALE) {
         item(0, &u64::try_from(n / SCALE)?.to_le_bytes())
@@ -95,6 +105,30 @@ fn accrued(start: u32, end: u32, rates: &[u8]) -> u128 {
         })
         .sum()
 }
+fn holder_accrual(whole_ont: u128, start: u32, end: u32, cutoff: u32) -> NodeResult<u128> {
+    accrued(start, end.min(cutoff), &OLD_RATES)
+        .checked_mul(whole_ont)
+        .ok_or_else(|| "ONG accrual overflow".into())
+}
+
+fn offset(s: &Storage, key: &[u8]) -> NodeResult<u32> {
+    Ok(stored(s, key)?
+        .map(|v| Reader { rest: v }.u32())
+        .transpose()?
+        .unwrap_or(0))
+}
+
+pub(super) fn grant(s: &Storage, owner: &Address, now: u64) -> NodeResult<u128> {
+    let cutoff = crate::network().holder_deadline;
+    let end = now.min(u64::from(cutoff)) as u32;
+    holder_accrual(
+        balance(s, &account(ONT, owner))? / SCALE,
+        offset(s, &key(ONT, &[b"unboundTimeOffset", owner]))?,
+        end.saturating_sub(GENESIS),
+        cutoff - GENESIS,
+    )
+}
+
 fn unbind(s: &mut Storage, c: &mut Context, holder: Option<(&Address, u128)>) -> NodeResult<()> {
     let Some(end) = c.time.checked_sub(GENESIS).filter(|&x| x > 0) else {
         return Ok(());
@@ -103,10 +137,7 @@ fn unbind(s: &mut Storage, c: &mut Context, holder: Option<(&Address, u128)>) ->
         Some((a, _)) => key(ONT, &[b"unboundTimeOffset", a]),
         None => key(ONT, &[b"unboundTimeOffset"]),
     };
-    let start = stored(s, &k)?
-        .map(|v| Reader { rest: v }.u32())
-        .transpose()?
-        .unwrap_or(0);
+    let start = offset(s, &k)?;
     if end == start || (end < start && c.preexec) {
         return Ok(());
     }
@@ -117,9 +148,8 @@ fn unbind(s: &mut Storage, c: &mut Context, holder: Option<(&Address, u128)>) ->
     let reserve = address(ONT);
     match holder {
         Some((a, old)) if old / SCALE > 0 => {
-            let amount = accrued(start, end.min(cutoff), &OLD_RATES)
-                .checked_mul(old / SCALE)
-                .and_then(|n| n.checked_mul(SCALE))
+            let amount = holder_accrual(old / SCALE, start, end, cutoff)?
+                .checked_mul(SCALE)
                 .ok_or("ONG accrual overflow")?;
             let k = allowance(ONG, &reserve, a);
             let available = balance(s, &k)?
@@ -217,9 +247,12 @@ pub(super) fn invoke(
         }
         "balanceOf" => return Ok(report(balance(s, &account(id, &read_addr(r)?))?)),
         "allowance" => {
-            return Ok(report(balance(
+            return Ok(neo(allowance_amount(
                 s,
-                &allowance(id, &read_addr(r)?, &read_addr(r)?),
+                id,
+                &read_addr(r)?,
+                &read_addr(r)?,
+                v2,
             )?))
         }
         "totalAllowance" => {
@@ -332,4 +365,34 @@ pub(super) fn normalize_ong(s: &mut Storage, addr: &Address) -> NodeResult<()> {
         put(s, k, n)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_uses_the_accounts_offset_and_whole_ont_until_the_network_cutoff() {
+        let owner = [3; 20];
+        let cutoff = crate::network().holder_deadline;
+        let start = cutoff - GENESIS - 2;
+        let mut storage = Storage::new();
+        put(&mut storage, account(ONT, &owner), 7 * SCALE + SCALE - 1).unwrap();
+        storage.insert(
+            key(ONT, &[b"unboundTimeOffset", &owner]),
+            item(0, &start.to_le_bytes()),
+        );
+        let rate = u128::from(OLD_RATES[(start / YEAR) as usize]);
+        for (timestamp, expected) in [
+            (cutoff - 2, 0),
+            (cutoff - 1, 7 * rate),
+            (cutoff, 14 * rate),
+            (cutoff + 1, 14 * rate),
+        ] {
+            assert_eq!(
+                grant(&storage, &owner, u64::from(timestamp)).unwrap(),
+                expected
+            );
+        }
+    }
 }

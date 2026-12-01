@@ -277,6 +277,15 @@ pub(super) fn genesis_balances(owner: Address, v2: bool) -> NodeResult<(u128, u1
     token::balances(genesis_snapshot()?, &owner, v2)
 }
 
+pub(super) fn genesis_allowance(id: u8, from: Address, to: Address, v2: bool) -> NodeResult<u128> {
+    token::allowance_amount(genesis_snapshot()?, id, &from, &to, v2)
+}
+
+pub(super) fn genesis_grant(owner: Address) -> NodeResult<u128> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    token::grant(genesis_snapshot()?, &owner, now.as_secs())
+}
+
 /// Metadata reads can run against a verified header without a contract state snapshot.
 pub(super) fn query(
     contract: Address,

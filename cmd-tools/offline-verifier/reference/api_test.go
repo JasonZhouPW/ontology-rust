@@ -281,22 +281,33 @@ func compareTokenAPIs(t *testing.T, binary, db string, owner common.Address) {
 	}
 	batch := map[string]interface{}{"id": 1, "jsonrpc": "2.0", "method": "getbalancesv2", "params": []string{owner.ToBase58(), utils.OntContractAddress.ToBase58(), owner.ToBase58()}}
 	require.Equal(t, post(ont.URL, batch), post(base, batch))
+	checkToken := func(method string, params []string, path string, fields map[string]interface{}) {
+		t.Helper()
+		req := map[string]interface{}{"id": 1, "jsonrpc": "2.0", "method": method, "params": params}
+		require.Equal(t, post(ont.URL, req), post(base, req), "RPC %s %v", method, params)
+		path = "/api/v1/" + strings.TrimPrefix(method, "get") + "/" + path
+		require.Equal(t, read(client.Get(handlers.URL+path)), read(client.Get(base+path)), "REST %s", path)
+		fields["Action"], fields["Id"] = method, "token-query"
+		wres := func(c *websocket.Conn) interface{} {
+			require.NoError(t, c.SetReadDeadline(time.Now().Add(3*time.Second)))
+			require.NoError(t, c.WriteJSON(fields))
+			var v interface{}
+			require.NoError(t, c.ReadJSON(&v))
+			return v
+		}
+		require.Equal(t, wres(goWS), wres(ws), "WS %s %v", method, params)
+	}
 	for _, a := range []common.Address{owner, utils.OntContractAddress, {}} {
 		addr := a.ToBase58()
-		for _, method := range []string{"getbalance", "getbalancev2"} {
-			req := map[string]interface{}{"id": 1, "jsonrpc": "2.0", "method": method, "params": []interface{}{addr}}
-			require.Equal(t, post(ont.URL, req), post(base, req))
-			path := "/api/v1/" + strings.TrimPrefix(method, "get") + "/" + addr
-			require.Equal(t, read(client.Get(handlers.URL+path)), read(client.Get(base+path)))
-			wreq := map[string]interface{}{"Action": method, "Addr": addr, "Id": "balance"}
-			wres := func(c *websocket.Conn) interface{} {
-				require.NoError(t, c.SetReadDeadline(time.Now().Add(3*time.Second)))
-				require.NoError(t, c.WriteJSON(wreq))
-				var v interface{}
-				require.NoError(t, c.ReadJSON(&v))
-				return v
+		for _, method := range []string{"getbalance", "getbalancev2", "getgrantong", "getunboundong"} {
+			checkToken(method, []string{addr}, addr, map[string]interface{}{"Addr": addr})
+		}
+		for _, method := range []string{"getallowance", "getallowancev2"} {
+			for _, asset := range []string{"Ont", "ONG"} {
+				from := utils.OntContractAddress.ToHexString()
+				params := []string{asset, from, addr}
+				checkToken(method, params, strings.Join(params, "/"), map[string]interface{}{"Asset": asset, "From": from, "To": addr})
 			}
-			require.Equal(t, wres(goWS), wres(ws))
 		}
 		q := map[string]string{"query": fmt.Sprintf(`{getBalance(addr:"%s"){ont ong height}}`, addr)}
 		require.Equal(t, post(handlers.URL+"/query", q), post(base+"/query", q))
@@ -310,6 +321,19 @@ func compareTokenAPIs(t *testing.T, binary, db string, owner common.Address) {
 			require.Equal(t, post(ethServer.URL, req), post(base+"/eth", req), m)
 		}
 	}
+	grantRequest := map[string]interface{}{"id": 1, "jsonrpc": "2.0", "method": "getgrantong", "params": []string{owner.ToBase58()}}
+	grant := post(ont.URL, grantRequest).(map[string]interface{})
+	require.Equal(t, json.Number("0"), grant["error"])
+	require.NotEqual(t, "0", grant["result"])
+	fmt.Printf("holder grant at height %d: %s (10^-9 ONG)\n", ledger.DefLedger.GetCurrentBlockHeight(), grant["result"])
+	for _, method := range []string{"getgrantong", "getunboundong"} {
+		for _, addr := range []string{owner.ToHexString(), "invalid"} {
+			checkToken(method, []string{addr}, addr, map[string]interface{}{"Addr": addr})
+		}
+	}
+	for _, params := range [][]string{{"eth", owner.ToBase58(), owner.ToBase58()}, {"ont", "invalid", owner.ToBase58()}, {"ong", owner.ToBase58(), "invalid"}} {
+		checkToken("getallowancev2", params, strings.Join(params, "/"), map[string]interface{}{"Asset": params[0], "From": params[1], "To": params[2]})
+	}
 	fmt.Printf("PASS Go/Rust token & account APIs at height %d: three addresses, RPC, REST, WS, GraphQL and Ethereum RPC\n", ledger.DefLedger.GetCurrentBlockHeight())
 }
 
@@ -322,12 +346,16 @@ func checkUnknownTokenState(t *testing.T, binary, db string, owner common.Addres
 	defer func() { cmd.Process.Kill(); cmd.Wait() }()
 	sc := bufio.NewScanner(out)
 	require.True(t, sc.Scan())
-	url := strings.TrimPrefix(sc.Text(), "listening ") + "/api/v1/balance/" + owner.ToBase58()
+	base := strings.TrimPrefix(sc.Text(), "listening ") + "/api/v1/"
+	addr := owner.ToBase58()
 	client := http.Client{Timeout: 3 * time.Second}
-	resp, e := client.Get(url)
-	require.NoError(t, e)
-	defer resp.Body.Close()
-	var value struct{ Error uint32 }
-	require.NoError(t, json.NewDecoder(resp.Body).Decode(&value))
-	require.Equal(t, uint32(45001), value.Error)
+	for _, path := range []string{"balance/" + addr, "allowance/ont/" + addr + "/" + addr, "allowancev2/ong/" + addr + "/" + addr, "grantong/" + addr, "unboundong/" + addr} {
+		resp, e := client.Get(base + path)
+		require.NoError(t, e)
+		var value struct{ Error uint32 }
+		e = json.NewDecoder(resp.Body).Decode(&value)
+		resp.Body.Close()
+		require.NoError(t, e)
+		require.Equal(t, uint32(45001), value.Error, path)
+	}
 }
