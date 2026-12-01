@@ -16,6 +16,7 @@ pub struct Network {
     pub genesis: &'static [u8],
     pub genesis_hash: &'static str,
     pub checkpoints: &'static [Checkpoint],
+    pub(crate) governance: Option<crate::node::vbft::governance::Pool>,
     pub quorum: u32,
     pub extra_signers: u32,
     pub decimals: u32,
@@ -56,6 +57,7 @@ pub const MAINNET: Network = Network {
             state_root: "2cd7b6410e33c0ed61bf21fc57712560a6176b792535684b2636e116b1273937",
         },
     ],
+    governance: None,
     quorum: 20_000_000,
     extra_signers: 20_951_000,
     decimals: 13_920_000,
@@ -87,6 +89,7 @@ pub const POLARIS: Network = Network {
         block_root: "bf028a748386aa8bca19526706e30f42e7cc4979a5a8c799690f52563dd23545",
         state_root: "c3a06f45d08079d397befdc8c1ccaec4bbdaae12761c6e5c47948e806e810b67",
     }],
+    governance: None,
     quorum: 0,
     extra_signers: 2_644_300,
     decimals: 0,
@@ -129,8 +132,19 @@ fn local_genesis(path: &str) -> crate::Result<Network> {
     {
         return Err("local genesis requires an unsigned empty height-zero block");
     }
+    let info =
+        serde_json::from_slice(header.payload).map_err(|_| "invalid local genesis payload")?;
+    let governance = crate::node::vbft::governance::Pool::from_genesis(&info)
+        .map_err(|_| "invalid local governance bootstrap")?;
     let digest = header.hash;
-    let id = u64::from_le_bytes(digest[..8].try_into().unwrap()) | (1 << 63);
+    // Older binaries ignore local_governance in a custom genesis. Isolate their
+    // ledgers so neither version can append under the other consensus rules.
+    let ledger_domain = if governance.is_some() {
+        crate::hash(&[b"ontology-local-fixed-stakes-v1".as_slice(), &digest].concat())
+    } else {
+        digest
+    };
+    let id = u64::from_le_bytes(ledger_domain[..8].try_into().unwrap()) | (1 << 63);
     static LOCAL: OnceLock<(Vec<u8>, String)> = OnceLock::new();
     LOCAL
         .set((raw, crate::display(digest)))
@@ -140,6 +154,7 @@ fn local_genesis(path: &str) -> crate::Result<Network> {
         name: "local",
         id,
         chain_id: id,
+        governance,
         genesis,
         genesis_hash,
         checkpoints: &[],

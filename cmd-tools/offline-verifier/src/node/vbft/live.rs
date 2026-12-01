@@ -1,4 +1,4 @@
-//! Local empty-block consensus. All outbound votes reserve the same per-height
+//! Local consensus for empty blocks and scheduled governance transactions. All outbound votes reserve the same per-height
 //! block decision across roles before signing. Sealing uses the ordinary ledger path.
 use super::{
     round::Round,
@@ -27,7 +27,10 @@ pub(in crate::node) struct Context {
     previous: serde_json::Value,
     cfg_height: u32,
     root: Hash,
-    scheduled: bool,
+    paused: bool,
+    transition: Option<super::governance::Config<'static>>,
+    transaction: Vec<u8>,
+    tx_root: Hash,
 }
 impl Context {
     pub(in crate::node) fn new(
@@ -37,10 +40,11 @@ impl Context {
         info: &[u8],
         cfg_height: u32,
         cfg: &str,
-        root: Hash,
+        candidate_root: impl FnOnce(Hash) -> NodeResult<Hash>,
     ) -> NodeResult<Self> {
         let previous = serde_json::from_slice(info)?;
-        let round = Round::from_parent(height, &previous, &serde_json::from_str(cfg)?)?;
+        let config = serde_json::from_str(cfg)?;
+        let round = Round::from_parent(height, &previous, &config)?;
         let n = round.committee.keys.len();
         if !(4..=128).contains(&n)
             || n < 3 * (round.committee.legacy_quorum - 1) + 1
@@ -56,14 +60,31 @@ impl Context {
             .checked_sub(cfg_height)
             .ok_or("invalid config height")?
             >= round.committee.interval;
+        let transition = crate::network()
+            .governance
+            .as_ref()
+            .filter(|_| scheduled)
+            .map(|pool| pool.next(&config, cfg_height, height))
+            .transpose()?;
+        let paused = scheduled && transition.is_none();
+        let (transaction, tx_root) = if transition.is_some() {
+            let tx = super::system_transaction(height);
+            let hash = super::system_hash(&tx);
+            (tx, hash)
+        } else {
+            (Vec::new(), [0; 32])
+        };
         Ok(Self {
             round,
             parent,
             time,
             previous,
             cfg_height,
-            root,
-            scheduled,
+            root: candidate_root(tx_root)?,
+            paused,
+            transition,
+            transaction,
+            tx_root,
         })
     }
     fn valid_time(&self, time: u32) -> NodeResult<bool> {
@@ -72,23 +93,23 @@ impl Context {
     }
     fn header(&self, leader: u32, value: &[u8], proof: &[u8], time: u32) -> NodeResult<Vec<u8>> {
         #[derive(serde::Serialize)]
-        struct Info {
+        struct Info<'a> {
             leader: u32,
             vrf_value: String,
             vrf_proof: String,
             last_config_block_num: u32,
-            new_chain_config: Option<()>,
+            new_chain_config: Option<&'a super::governance::Config<'a>>,
         }
         let info = Info {
             leader,
             vrf_value: STANDARD.encode(value),
             vrf_proof: STANDARD.encode(proof),
             last_config_block_num: self.cfg_height,
-            new_chain_config: None,
+            new_chain_config: self.transition.as_ref(),
         };
         let mut raw = vec![0; 4];
         raw.extend(self.parent);
-        raw.extend([0; 32]);
+        raw.extend(self.tx_root);
         raw.extend(self.root);
         raw.extend(time.to_le_bytes());
         raw.extend(self.round.height.to_le_bytes());
@@ -103,6 +124,7 @@ pub(in crate::node) fn genesis(
     timestamp: u32,
     interval: u32,
     keys: &[&str],
+    governance: Option<super::governance::Pool>,
 ) -> NodeResult<Vec<u8>> {
     use serde_json::json;
     if !(4..=128).contains(&keys.len()) || interval == 0 {
@@ -117,7 +139,11 @@ pub(in crate::node) fn genesis(
     let n = keys.len();
     let config = json!({"version":1,"view":1,"n":n,"c":(n-1)/3,"peers":peers,"pos_table":(0..n).collect::<Vec<_>>(),"MaxBlockChangeView":interval});
     super::Committee::parse(&config)?;
-    let info = json!({"leader":0,"vrf_value":STANDARD.encode([0;65]),"vrf_proof":STANDARD.encode([0;64]),"last_config_block_num":0,"new_chain_config":config});
+    let mut info = json!({"leader":0,"vrf_value":STANDARD.encode([0;65]),"vrf_proof":STANDARD.encode([0;64]),"last_config_block_num":0,"new_chain_config":config});
+    if let Some(pool) = governance {
+        info["local_governance"] = serde_json::to_value(pool)?;
+        super::governance::Pool::from_genesis(&info)?;
+    }
     let mut raw = vec![0; 100];
     raw.extend(timestamp.to_le_bytes());
     raw.extend([0; 12]);
@@ -127,7 +153,7 @@ pub(in crate::node) fn genesis(
 }
 
 fn blob(out: &mut Vec<u8>, data: &[u8]) {
-    // All locally produced fields are bounded by MAX_MESSAGE.
+    // Local messages and bounded private-genesis payloads fit in a u16.
     if data.len() < 253 {
         out.push(data.len() as u8)
     } else {
@@ -180,15 +206,16 @@ struct State {
 impl State {
     fn new(ctx: Context, key: &SigningKey, journal: &std::path::Path) -> NodeResult<Self> {
         let pk = key.verifying_key().to_encoded_point(true);
-        let own = *ctx
+        let own = ctx
             .round
             .committee
             .by_index
             .iter()
             .find(|(_, v)| v.as_slice() == pk.as_bytes())
-            .ok_or("validator key outside local committee")?
-            .0;
-        if ctx.scheduled {
+            .map(|(index, _)| *index)
+            .or_else(|| crate::network().governance.as_ref()?.index(pk.as_bytes()))
+            .ok_or("validator key outside local committee and candidate pool")?;
+        if ctx.paused {
             eprintln!(
                 "VBFT signing paused at height {}: governance transaction required",
                 ctx.round.height
@@ -206,7 +233,7 @@ impl State {
         })
     }
     fn receive(&mut self, raw: Arc<[u8]>) -> NodeResult<()> {
-        if self.ctx.scheduled || raw.len() > MAX_MESSAGE {
+        if self.ctx.paused || raw.len() > MAX_MESSAGE {
             return Ok(());
         }
         let mut r = Reader { rest: &raw };
@@ -261,7 +288,10 @@ impl State {
             return Ok(false);
         }
         let time = msg.u32()?;
-        if !self.ctx.valid_time(time)? || msg.length()? != 0 {
+        if !self.ctx.valid_time(time)?
+            || msg.length()? != usize::from(self.ctx.transition.is_some())
+            || msg.take(self.ctx.transaction.len())? != self.ctx.transaction
+        {
             return Ok(false);
         }
         let header = self.ctx.header(sender, value, proof, time)?;
@@ -396,7 +426,7 @@ impl State {
         journal: &std::path::Path,
         store: &mut Store,
     ) -> NodeResult<()> {
-        if self.ctx.scheduled
+        if self.ctx.paused
             || !self
                 .ctx
                 .valid_time(self.ctx.time.checked_add(1).ok_or("timestamp overflow")?)?
@@ -442,7 +472,8 @@ impl State {
                     blob(&mut msg, &proof);
                     msg.extend(height.to_le_bytes());
                     msg.extend(time.to_le_bytes());
-                    msg.push(0);
+                    msg.push(u8::from(self.ctx.transition.is_some()));
+                    msg.extend(&self.ctx.transaction);
                     msg.extend(hash);
                     msg.extend(hash);
                     blob(&mut msg, &sig);
@@ -525,7 +556,8 @@ impl State {
             for (_, s) in entries {
                 blob(&mut block, s);
             }
-            block.extend(0u32.to_le_bytes());
+            block.extend(u32::from(self.ctx.transition.is_some()).to_le_bytes());
+            block.extend(&self.ctx.transaction);
             store.append(block)?;
             break;
         }
@@ -617,6 +649,7 @@ mod tests {
             10,
             100,
             &pubs.iter().map(String::as_str).collect::<Vec<_>>(),
+            None,
         )
         .unwrap();
         let h = crate::read_header(&mut Reader { rest: &raw }).unwrap();
@@ -628,7 +661,7 @@ mod tests {
             h.payload,
             0,
             &info["new_chain_config"].to_string(),
-            [7; 32],
+            |_| Ok([7; 32]),
         )
         .unwrap();
         let leader = ctx.round.proposers[0];

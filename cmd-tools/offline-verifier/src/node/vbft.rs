@@ -1,3 +1,4 @@
+pub(crate) mod governance;
 pub(super) mod live;
 pub(super) mod round;
 pub(super) mod signer;
@@ -205,29 +206,37 @@ pub(super) fn anchor_config(bytes: &[u8], raw: &[u8], expected: &str) -> NodeRes
 }
 
 // The Go proposal builder inserts precisely CreateGovernaceTransaction(height)
-// at MaxBlockChangeView. This path is confined to certified block import.
+// at MaxBlockChangeView in both full and empty proposals.
+fn system_transaction(height: u32) -> Vec<u8> {
+    let mut raw = vec![0, 0xd1];
+    raw.extend(height.to_le_bytes());
+    raw.extend(0u64.to_le_bytes());
+    raw.extend(u64::MAX.to_le_bytes());
+    raw.extend([0; 20]);
+    let prefix = b"\x00\x0acommitDpos\x14";
+    let suffix = b"\x07\x00\x68\x16Ontology.Native.Invoke";
+    raw.push((prefix.len() + 19 + suffix.len()) as u8);
+    raw.extend(prefix);
+    raw.extend([0; 19]);
+    raw.extend(suffix);
+    raw.extend([0; 2]); // empty attributes, empty witnesses
+    raw
+}
+fn system_hash(raw: &[u8]) -> crate::Hash {
+    crate::hash(&raw[..raw.len() - 1])
+}
 pub(crate) fn governance_transaction(
     r: &mut Reader,
     height: u32,
 ) -> crate::Result<crate::Transaction> {
-    let start = r.rest;
-    let mut code = b"\x00\x0acommitDpos\x14".to_vec();
-    code.extend_from_slice(&[0; 19]);
-    code.extend_from_slice(b"\x07\x00\x68\x16Ontology.Native.Invoke");
-    if r.take(2)? != [0, 0xd1]
-        || r.u32()? != height
-        || r.u64()? != 0
-        || r.u64()? != u64::MAX
-        || r.take(20)? != [0; 20]
-        || r.blob()? != code
-        || r.byte()? != 0
-    {
+    if !r.rest.starts_with(&[0, 0xd1]) || r.rest.get(2..6) != Some(&height.to_le_bytes()) {
         return Err("wrong scheduled governance transaction");
     }
-    let hash = crate::hash(&start[..start.len() - r.rest.len()]);
-    if r.byte()? != 0 {
-        return Err("unexpected governance witness");
+    let expected = system_transaction(height);
+    if r.take(expected.len())? != expected {
+        return Err("wrong scheduled governance transaction");
     }
+    let hash = system_hash(&expected);
     Ok(crate::Transaction {
         category: "governance",
         thresholds: Vec::new(),
@@ -248,7 +257,7 @@ pub(super) fn validate_next(
     previous: &[u8],
     active_height: u32,
     config: &str,
-    governance: bool,
+    block: &crate::VerifiedBlock,
 ) -> NodeResult<Option<String>> {
     let mut r = Reader { rest: raw };
     let h = read_header(&mut r)?;
@@ -256,13 +265,14 @@ pub(super) fn validate_next(
     if h.timestamp <= previous.timestamp {
         return Err("nonincreasing VBFT timestamp".into());
     }
-    let committee = Committee::parse(&serde_json::from_str(config)?)?;
+    let cfg = serde_json::from_str(config)?;
+    let committee = Committee::parse(&cfg)?;
     let scheduled = h
         .height
         .checked_sub(active_height)
         .ok_or("invalid config height")?
         >= committee.interval;
-    if scheduled != governance {
+    if scheduled != block.governance {
         return Err("unexpected or missing scheduled governance transaction".into());
     }
     committee.certificate(&mut r, h.height)?;
@@ -277,6 +287,19 @@ pub(super) fn validate_next(
     // Early mainnet rotations (including 183) point at themselves. Go's
     // LoadCfgFromBlock selects the inline configuration on such headers.
     let last_config = config_height(&payload)?;
+    if let Some(pool) = &crate::network().governance {
+        let expected = if scheduled {
+            serde_json::to_value(pool.next(&cfg, active_height, h.height)?)?
+        } else {
+            Value::Null
+        };
+        if last_config != active_height
+            || payload["new_chain_config"] != expected
+            || block.transactions.len() != usize::from(scheduled)
+        {
+            return Err("block differs from local governance transition".into());
+        }
+    }
     let self_reference = !payload["new_chain_config"].is_null() && last_config == h.height;
     if last_config != active_height && !self_reference {
         return Err("VBFT config history mismatch".into());

@@ -271,6 +271,9 @@ impl Store {
         self.init(crate::network().genesis, 0, crate::network().genesis_hash)
     }
     pub fn init(&mut self, raw: &[u8], height: u32, hash: &str) -> NodeResult<()> {
+        if crate::network().governance.is_some() && raw != crate::network().genesis {
+            return Err("local governance requires its configured genesis anchor".into());
+        }
         let block = verify_block(raw)?;
         if block.height != height || display(block.hash) != hash {
             return Err("anchor height or hash mismatch".into());
@@ -429,15 +432,12 @@ impl Store {
     }
     pub(super) fn live_context(&self) -> NodeResult<vbft::live::Context> {
         let r = self.0.begin_read()?;
-        if !r.open_table(INDEX)?.is_empty()?
+        if (crate::network().governance.is_none() && !r.open_table(INDEX)?.is_empty()?)
             || r.open_table(HASHES)?.first()?.is_none_or(|(height, id)| {
                 height.value() != 0 || display(*id.value()) != crate::network().genesis_hash
             })
         {
-            return Err(
-                "local validator requires an empty transaction history from the configured genesis"
-                    .into(),
-            );
+            return Err("unsupported local validator anchor or transaction history".into());
         }
         let (tip, parent) = head(&r)?;
         let height = tip.checked_add(1).ok_or("height overflow")?;
@@ -445,7 +445,7 @@ impl Store {
         let raw = blocks.get(tip)?.ok_or("missing parent")?;
         let h = crate::read_header(&mut crate::Reader { rest: raw.value() })?;
         let (cfg_height, cfg) = active(&r, "active")?.ok_or("missing committee")?;
-        let root = proofs::candidate_root(&r.open_table(proofs::NODES)?, height, [0; 32])?;
+        let nodes = r.open_table(proofs::NODES)?;
         vbft::live::Context::new(
             height,
             parent,
@@ -453,7 +453,7 @@ impl Store {
             h.payload,
             cfg_height,
             &cfg,
-            root,
+            |leaf| proofs::candidate_root(&nodes, height, leaf),
         )
     }
     pub fn next_round(&self) -> NodeResult<serde_json::Value> {
@@ -530,7 +530,7 @@ impl Store {
             let rotation = match active(&r, "active")? {
                 Some((h, cfg)) => {
                     let parent = blocks.get(tip)?.ok_or("missing parent")?;
-                    vbft::validate_next(&raw, parent.value(), h, &cfg, block.governance)?
+                    vbft::validate_next(&raw, parent.value(), h, &cfg, &block)?
                 }
                 None if block.governance => {
                     return Err("governance transaction requires a certified block".into())
@@ -905,7 +905,7 @@ impl Store {
                     return Err(format!("broken chain at {h}").into());
                 }
                 if let Some((ch, c)) = &cfg {
-                    if let Some(next) = vbft::validate_next(raw, bytes, *ch, c, block.governance)? {
+                    if let Some(next) = vbft::validate_next(raw, bytes, *ch, c, &block)? {
                         cfg = Some((h, next));
                     }
                 } else if block.governance {
